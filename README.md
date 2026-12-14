@@ -31,8 +31,14 @@ geometry-dash-ai calibrate --backend portal --write-local
 geometry-dash-ai observe --frames 300 --preview
 geometry-dash-ai shadow --frames 300 --preview
 geometry-dash-ai benchmark
+geometry-dash-ai evaluate --count 33 --seed 41 --mode both
 geometry-dash-ai stop
 ```
+
+The offline evaluation laboratory generates seeded cube, ship, and transition
+scenarios, scores ground-truth and pixel-driven rollouts separately, and reports
+collisions, false-safe decisions, and reproducible failure IDs. See the
+[evaluation guide](docs/evaluation.md).
 
 ## Application workflow
 
@@ -99,7 +105,7 @@ portal capture -> validated latest frame -> perception/tracking -> local geometr
 
 The packages remain separated into `app`, `capture`, `vision`, `tracking`,
 `physics`, `planning`, `control`, `learning`, `telemetry`, `ui`, `config`, and
-`simulation`. See [architecture](docs/architecture.md), [capture](docs/capture.md),
+`simulation`, and `evaluation`. See [architecture](docs/architecture.md), [capture](docs/capture.md),
 [perception](docs/perception.md), [planner](docs/planner.md), and the
 [user guide](docs/user-guide.md).
 

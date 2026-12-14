@@ -63,6 +63,23 @@ class ShipTests(unittest.TestCase):
         )
         self.assertTrue(decision.hold)
 
+    def test_small_candidate_budgets_still_consider_both_first_actions(self) -> None:
+        near_floor = ShipState(0.0, 2.0, 180.0, -35.0, 20.0, 16.0, False)
+        for budget in (2, 3, 4, 7):
+            with self.subTest(budget=budget):
+                decision = plan_ship_action(
+                    near_floor,
+                    self.corridor,
+                    self.physics,
+                    ShipPlannerConfig(maximum_candidates=budget),
+                )
+                self.assertEqual(len(decision.candidates), budget)
+                self.assertEqual(
+                    {option.actions[0] for option in decision.candidates}, {False, True},
+                )
+                self.assertTrue(decision.hold)
+                self.assertFalse(decision.all_candidates_unsafe)
+
     def test_non_finite_state_and_unbounded_horizon_are_rejected(self) -> None:
         with self.assertRaises(ValueError):
             ShipState(0.0, math.nan, 1.0, 0.0, 20.0, 16.0, False)

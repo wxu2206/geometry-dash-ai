@@ -67,6 +67,11 @@ flowchart TD
   and a mechanics-focused scenario catalog (floor, spikes, gaps, platforms,
   ship corridors, and mode portals) for development and CI; it is not a
   representation of Stereo Madness data.
+- `evaluation` generates seeded mechanics cases and runs the production planners
+  against an independent synthetic physics reference. Oracle rollouts use the
+  reference state and geometry. End-to-end rollouts construct a perception
+  pipeline and send only synthetic frames into it. Actions terminate in the
+  reference stepper and reports go to stdout. See the [evaluation guide](evaluation.md).
 - `config`: loads validated TOML and provides immutable settings.
 
 ## Shared Runtime Models

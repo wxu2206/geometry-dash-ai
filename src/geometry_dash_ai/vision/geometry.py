@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import islice
+from math import ceil
 
 import numpy as np
 
 from geometry_dash_ai.capture.models import CapturedFrame
-from geometry_dash_ai.vision.components import Component, analysis_scale, components
+from geometry_dash_ai.vision.components import MAX_COMPONENTS, Component, analysis_scale, components
 from geometry_dash_ai.vision.models import GeometryDetection, PlayerDetection, ScreenBox
 
 
@@ -47,22 +49,20 @@ class ClassicalGeometryDetector:
                 ),
             )
         minimum_width = max(2, self._config.minimum_floor_width_px // scale)
-        floors, floor_rows = self._horizontal_segments(
-            bright, lower_half=True, minimum_width=minimum_width
-        )
-        ceiling_segments, ceiling_rows = self._horizontal_segments(
+        floors = self._horizontal_segments(bright, lower_half=True, minimum_width=minimum_width)
+        ceiling_segments = self._horizontal_segments(
             bright, lower_half=False, minimum_width=minimum_width
         )
         object_mask = bright.copy()
-        for row in (*floor_rows, *ceiling_rows):
-            object_mask[max(0, row - 2) : min(object_mask.shape[0], row + 3), :] = False
-        solids = tuple(
-            self._box_from_component(item)
-            for item in components(
-                object_mask,
-                max(2, self._config.minimum_area_px // (scale * scale)),
-            )
+        for surface in (*floors, *ceiling_segments[:1]):
+            self._erase_box(object_mask, surface)
+        minimum_area = max(2, self._config.minimum_area_px // (scale * scale))
+        solid_boxes = (
+            box
+            for item in components(object_mask, minimum_area)
+            for box in self._solid_boxes(object_mask, item, minimum_area)
         )
+        solids = tuple(islice(solid_boxes, MAX_COMPONENTS))
         red = (
             (rgb[:, :, 0].astype(np.int16) - rgb[:, :, 1].astype(np.int16) >= 80)
             & (rgb[:, :, 0].astype(np.int16) - rgb[:, :, 2].astype(np.int16) >= 80)
@@ -70,10 +70,7 @@ class ClassicalGeometryDetector:
         )
         spikes = tuple(
             box
-            for item in components(
-                red,
-                max(2, self._config.minimum_area_px // (scale * scale)),
-            )
+            for item in components(red, minimum_area)
             for box in self._spike_boxes(item, floors)
         )
         floors = tuple(self._scale_box(box, scale) for box in floors)
@@ -90,15 +87,13 @@ class ClassicalGeometryDetector:
         *,
         lower_half: bool,
         minimum_width: int,
-    ) -> tuple[tuple[ScreenBox, ...], tuple[int, ...]]:
+    ) -> tuple[ScreenBox, ...]:
         height, width = mask.shape
         start, end = (height // 2, height) if lower_half else (0, height // 2)
         counts = mask[start:end].sum(axis=1)
-        candidates = (
-            np.where(counts >= max(minimum_width, width // 5))[0] + start
-        )
+        candidates = np.where(counts >= max(minimum_width, width // 5))[0] + start
         if not len(candidates):
-            return (), ()
+            return ()
         row = int(candidates[-1] if lower_half else candidates[0])
         runs: list[ScreenBox] = []
         line = mask[row]
@@ -109,16 +104,35 @@ class ClassicalGeometryDetector:
                 run_start = x
             if not enabled and run_start is not None:
                 if x - run_start >= minimum_width:
-                    runs.append(ScreenBox(float(run_start), float(row), float(x - run_start), 2.0))
+                    runs.append(self._surface_box(mask, row, run_start, x, lower_half))
                 run_start = None
-        return tuple(runs), (row,)
+        return tuple(runs)
+
+    @staticmethod
+    def _surface_box(
+        mask: np.ndarray, anchor: int, left: int, right: int, lower_half: bool
+    ) -> ScreenBox:
+        # Follow the visible strip toward the playfield. A fixed-width erase
+        # around the outer edge leaves thicker strips behind as phantom solids.
+        step = -1 if lower_half else 1
+        inner = anchor
+        for offset in range(1, 8):
+            row = anchor + step * offset
+            if not 0 <= row < mask.shape[0]:
+                break
+            if int(np.count_nonzero(mask[row, left:right])) < (right - left) * 0.9:
+                break
+            inner = row
+        top = min(anchor, inner)
+        thickness = abs(inner - anchor) + 1
+        return ScreenBox(float(left), float(top), float(right - left), float(thickness))
 
     @staticmethod
     def _erase_box(mask: np.ndarray, box: ScreenBox) -> None:
         left = max(0, int(box.x))
-        right = min(mask.shape[1], int(box.right) + 1)
+        right = min(mask.shape[1], ceil(box.right))
         top = max(0, int(box.y))
-        bottom = min(mask.shape[0], int(box.bottom) + 1)
+        bottom = min(mask.shape[0], ceil(box.bottom))
         mask[top:bottom, left:right] = False
 
     @staticmethod
@@ -128,6 +142,40 @@ class ClassicalGeometryDetector:
         return ScreenBox(
             float(component.x), float(component.y), float(component.width), float(component.height)
         )
+
+    def _solid_boxes(
+        self, mask: np.ndarray, component: Component, minimum_area: int
+    ) -> tuple[ScreenBox, ...]:
+        """Preserve clearance at visible steps that share a flat top or base."""
+        fallback = (self._box_from_component(component),)
+        if component.width < 8 or component.area == component.width * component.height:
+            return fallback
+        left, top = component.x, component.y
+        shape = mask[top : top + component.height, left : left + component.width]
+        flat_top = bool(shape[0].all())
+        if not flat_top and not shape[-1].all():
+            return fallback
+        columns = shape.sum(axis=0)
+        if int(columns.sum()) != component.area:
+            return fallback
+        ordered = shape if flat_top else shape[::-1]
+        if not np.array_equal(ordered, np.arange(component.height)[:, None] < columns):
+            return fallback
+        edges = [0, *(int(edge) + 1 for edge in np.flatnonzero(np.diff(columns))), component.width]
+        if not 3 <= len(edges) <= 7:
+            return fallback
+        steps = []
+        previous_height: int | None = None
+        for start, stop in zip(edges, edges[1:], strict=False):
+            width, height = stop - start, int(columns[start])
+            if width < 4 or width * height < minimum_area:
+                return fallback
+            if previous_height is not None and abs(height - previous_height) < 3:
+                return fallback
+            y = top if flat_top else top + component.height - height
+            steps.append(ScreenBox(float(left + start), float(y), float(width), float(height)))
+            previous_height = height
+        return tuple(steps)
 
     @staticmethod
     def _scale_box(box: ScreenBox, scale: int) -> ScreenBox:

@@ -20,11 +20,8 @@ from geometry_dash_ai.capture.source import FrameSource
 from geometry_dash_ai.config.settings import AppConfig, load_config
 from geometry_dash_ai.telemetry import ShadowTelemetryWriter, configure_logging
 from geometry_dash_ai.telemetry.frames import DiagnosticFrameBuffer
-from geometry_dash_ai.tracking import GeometryFuser, PlayerTracker, ScrollEstimator
 from geometry_dash_ai.ui import DebugViewerUnavailable, TkDebugViewer
-from geometry_dash_ai.vision.geometry import ClassicalGeometryDetector, GeometryDetectorConfig
-from geometry_dash_ai.vision.pipeline import PerceptionPipeline
-from geometry_dash_ai.vision.player import ClassicalPlayerDetector, PlayerDetectorConfig
+from geometry_dash_ai.vision.pipeline import build_pipeline as build_pipeline
 from geometry_dash_ai.vision.runtime import ObserveOnlyRuntime
 
 
@@ -49,30 +46,6 @@ def _parser() -> argparse.ArgumentParser:
         help="evaluate and display planner recommendations without sending input",
     )
     return parser
-
-
-def build_pipeline(config: AppConfig) -> PerceptionPipeline:
-    return PerceptionPipeline(
-        ClassicalPlayerDetector(
-            PlayerDetectorConfig(
-                config.vision.player_min_pixels,
-                config.vision.player_max_pixels,
-                config.vision.color_tolerance,
-                config.vision.cube_color,
-                config.vision.ship_color,
-            )
-        ),
-        ClassicalGeometryDetector(GeometryDetectorConfig(config.vision.geometry_min_area_px)),
-        PlayerTracker(
-            config.vision.maximum_velocity_px_s,
-            config.vision.mode_history_frames,
-            config.vision.tracker_max_missing_seconds,
-        ),
-        GeometryFuser(config.vision.geometry_cache_frames),
-        ScrollEstimator(),
-        config.vision.minimum_confidence,
-        config.planning.maximum_obstacles,
-    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

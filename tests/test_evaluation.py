@@ -1,0 +1,232 @@
+from __future__ import annotations
+
+import builtins
+import json
+from dataclasses import replace
+from unittest.mock import patch
+
+import pytest
+
+from geometry_dash_ai.app.cli import main
+from geometry_dash_ai.evaluation.calibration import verify_calibration
+from geometry_dash_ai.evaluation.campaign import CampaignRequest, evaluate_cases
+from geometry_dash_ai.evaluation.cli import MAX_OUTPUT_BYTES, bounded_json
+from geometry_dash_ai.evaluation.compare import compare_reports
+from geometry_dash_ai.evaluation.reference import ReferenceSimulator
+from geometry_dash_ai.evaluation.runner import (
+    EvaluationConfig,
+    EvaluationMode,
+    FailureCategory,
+    ModeMetrics,
+    _assess_forecast,
+    _Candidate,
+    _Decision,
+    evaluate_scenario,
+)
+from geometry_dash_ai.evaluation.scenarios import (
+    ScenarioCategory,
+    ScenarioSplit,
+    generate_scenario,
+    replay_scenario,
+)
+from geometry_dash_ai.evaluation.tuning import (
+    _Outcome,
+    _safety_regression,
+    _Trial,
+    parameter_grid,
+    run_tuning,
+)
+from geometry_dash_ai.planning.cube import CubePlannerConfig
+from geometry_dash_ai.simulation.models import (
+    Block,
+    FloorSegment,
+    GameMode,
+    Level,
+    PlayerState,
+    Rect,
+    SimulationStatus,
+)
+
+
+def test_matched_replay_counts_false_safe_and_false_unsafe_separately() -> None:
+    blocked = ReferenceSimulator(
+        Level(500, (FloorSegment(0, 500),), blocks=(Block(Rect(30, 0, 36, 100)),)),
+    )
+    clear = ReferenceSimulator(Level(500, (FloorSegment(0, 500),)))
+    stats = ModeMetrics()
+    no_collision = _Candidate(None, (), None)
+    predicts_collision = _Candidate(None, (), 2)
+    assert _assess_forecast(
+        blocked, _Decision(no_collision, (no_collision,), 8, 1, 1), 8, stats,
+    ) == (True, False, True)
+    assert _assess_forecast(
+        clear, _Decision(predicts_collision, (predicts_collision,), 8, 1, 1), 8, stats,
+    ) == (False, True, False)
+    report = stats.report()
+    assert report["false_safe_rate"] == 1
+    assert report["false_unsafe_rate"] == 1
+    assert report["counts"] == {
+        "all_unsafe": 1, "correct_all_unsafe": 0, "false_safe": 1, "false_unsafe": 1,
+        "forecast_safe": 1, "forecast_unsafe": 1, "reference_all_unsafe": 1,
+    }
+    assert _assess_forecast(
+        blocked, _Decision(no_collision, (no_collision,), 8, 1, 1), 0, stats,
+    ) == (None, None, None)
+
+
+def test_paired_pipeline_uses_pixels_and_does_not_load_live_modules() -> None:
+    scenario = generate_scenario(0, ScenarioSplit.DEVELOPMENT, ScenarioCategory.FLAT, 0)
+    initial_import = builtins.__import__
+    denied = (
+        "geometry_dash_ai.control", "geometry_dash_ai.capture.portal",
+        "geometry_dash_ai.capture.mss_source", "geometry_dash_ai.app.supervisor",
+        "geometry_dash_ai.app.ui", "geometry_dash_ai.vision.__main__",
+    )
+
+    def isolated_import(name, *args, **kwargs):
+        if name.startswith(denied):
+            raise AssertionError(f"evaluation imported {name}")
+        return initial_import(name, *args, **kwargs)
+
+    with patch("builtins.__import__", isolated_import):
+        rollout = evaluate_scenario(scenario, EvaluationMode.END_TO_END, maximum_ticks=8)
+    assert rollout.status is SimulationStatus.RUNNING
+    assert rollout.failure is FailureCategory.FRAME_BUDGET_EXHAUSTED
+    assert rollout.modes[GameMode.CUBE].counts["plans"] > 0
+    assert rollout.stages_ms["render"] > 0
+    assert rollout.stages_ms["perception"] > 0
+
+
+def test_repeat_campaign_and_replay_have_identical_gameplay() -> None:
+    scene = generate_scenario(5, ScenarioSplit.VALIDATION, ScenarioCategory.FLAT, 0)
+    fast = EvaluationConfig(cube=CubePlannerConfig(
+        horizon_seconds=0.2, maximum_jump_delay_frames=3, robustness_window_frames=0,
+    ))
+    original = evaluate_cases((scene,), EvaluationMode.BOTH, fast)
+    replay = evaluate_cases((replay_scenario(scene.case_id),), EvaluationMode.BOTH, fast)
+    assert original["gameplay_digest"] == replay["gameplay_digest"]
+    assert original["scenario_digest"] == replay["scenario_digest"]
+    assert original["paired"] == {"both_solved": 1}
+    assert original["failure_examples"] == []
+    assert original["evaluated_cases"] == 1
+
+
+def test_ship_metrics_do_not_count_cube_landings() -> None:
+    scene = generate_scenario(5, ScenarioSplit.VALIDATION, ScenarioCategory.WIDE_CORRIDOR, 0)
+    # Exercise initial velocity and held-state routing without running a long test.
+    scene = replace(scene, start=replace(scene.start, vy=-20))
+    result = evaluate_scenario(scene, EvaluationMode.ORACLE, maximum_ticks=25)
+    assert result.modes[GameMode.SHIP].clearance.minimum is not None
+    assert result.modes[GameMode.SHIP].counts["ticks"] == 25
+    assert result.modes[GameMode.CUBE].counts["landings"] == 0
+    assert scene.initial_state == PlayerState(
+        x=scene.start.x, y=scene.start.y, vx=scene.start.vx, vy=-20,
+        grounded=False, mode=GameMode.SHIP,
+    )
+
+
+@pytest.mark.parametrize("args", [
+    ["--seed", "-1"], ["--seed", "9" * 80], ["--count", "0"], ["--count", "2001"],
+    ["--group", "cube", "--category", "wide-corridor"], ["--replay", "../../etc/passwd"],
+    ["--difficulty-min", "difficult", "--difficulty-max", "easy"], ["--max-failures", "101"],
+    ["--tune", "--count", "31"], ["--tune", "--split", "holdout"],
+])
+def test_cli_rejects_malformed_or_unbounded_inputs(args, capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(["evaluate", *args])
+    assert exc.value.code == 2
+    assert "error:" in capsys.readouterr().err
+
+
+def test_bounded_stdout_keeps_summary_and_never_serializes_non_finite() -> None:
+    report = {
+        "evaluated_cases": 10,
+        "failure_examples": [{"example": "x" * 100_000}] * 10,
+        "omitted_failure_examples": 0,
+    }
+    encoded = bounded_json(report)
+    assert len(encoded.encode()) + 1 <= MAX_OUTPUT_BYTES
+    result = json.loads(encoded)
+    assert result["evaluated_cases"] == 10
+    assert result["omitted_failure_examples"] == 8
+    assert len(report["failure_examples"]) == 10
+    with pytest.raises(ValueError):
+        bounded_json({"bad": float("nan")})
+
+
+def test_tuning_grid_is_bounded_and_gates_per_case_safety() -> None:
+    variants = parameter_grid(EvaluationMode.BOTH)
+    assert len({item.name for item in variants}) == len(variants) <= 12
+    assert variants[0] == EvaluationConfig()
+    mode = EvaluationMode.ORACLE
+    before = _Trial(variants[0], {("a", mode): _Outcome(True, False, 0)}, {})
+    unsafe = _Trial(variants[1], {("a", mode): _Outcome(True, False, 1)}, {})
+    collision = _Trial(variants[1], {("a", mode): _Outcome(False, True, 0)}, {})
+    assert _safety_regression(before, unsafe)
+    assert _safety_regression(before, collision)
+    assert not _safety_regression(unsafe, before)
+    with pytest.raises(ValueError):
+        _safety_regression(before, _Trial(variants[1], {}, {}))
+    with pytest.raises(ValueError):
+        CampaignRequest(True, 0, ScenarioSplit.DEVELOPMENT, (ScenarioCategory.FLAT,))
+
+
+@pytest.mark.parametrize("failed_split", [ScenarioSplit.VALIDATION, ScenarioSplit.HOLDOUT, None])
+def test_tuning_opens_holdout_only_after_validation(failed_split) -> None:
+    case_requests = []
+
+    def cases(request):
+        case_requests.append(request.split)
+        return (generate_scenario(request.seed, request.split, ScenarioCategory.FLAT, 0),)
+
+    def trial(scenarios, mode, policy):
+        scene, = scenarios
+        baseline = policy.name == "baseline"
+        collision = baseline or scene.split is failed_split
+        false_safe = int(not baseline and scene.split is failed_split)
+        return _Trial(
+            policy, {(scene.case_id, mode): _Outcome(not collision, collision, false_safe)},
+            {"scenario_digest": "sandbox", "gameplay_digest": policy.name, "timing": {}},
+        )
+
+    request = CampaignRequest(1, 71, ScenarioSplit.DEVELOPMENT, (ScenarioCategory.FLAT,))
+    with (
+        patch("geometry_dash_ai.evaluation.tuning.case_sequence", side_effect=cases),
+        patch("geometry_dash_ai.evaluation.tuning._trial", side_effect=trial),
+    ):
+        result = run_tuning(request, EvaluationMode.ORACLE)
+    assert ("holdout" in result) == (failed_split is not ScenarioSplit.VALIDATION)
+    assert (ScenarioSplit.HOLDOUT in case_requests) == ("holdout" in result)
+    assert (result["recommendation"] is not None) == (failed_split is None)
+
+
+def test_offline_calibration_reduces_reserved_arc_error_and_recovers() -> None:
+    result = verify_calibration(71)
+    assert result == verify_calibration(71)
+    assert result["validation_mae_after"] < result["validation_mae_before"]
+    assert result["outlier_restored_known_good"]
+
+
+def test_revision_comparison_requires_a_matched_corpus_and_path() -> None:
+    old_counts = {
+        "evaluated": 3, "solved": 1, "collisions": 2, "false_safe": 2, "solvable_cases_solved": 1,
+    }
+    new_counts = {
+        "evaluated": 3, "solved": 3, "collisions": 0, "false_safe": 0, "solvable_cases_solved": 3,
+    }
+    before = {
+        "schema_version": 1, "scenario_digest": "a" * 64, "evaluated_cases": 3,
+        "gameplay_digest": "b" * 64,
+        "paths": {"oracle": {**old_counts, "categories": {"flat": old_counts}}},
+    }
+    after = {
+        **before, "gameplay_digest": "c" * 64,
+        "paths": {"oracle": {**new_counts, "categories": {"flat": new_counts}}},
+    }
+    comparison = compare_reports(before, after)
+    assert not comparison["identical_gameplay"]
+    assert comparison["paths"]["oracle"]["overall"] == {
+        "solved": 2, "collisions": -2, "false_safe": -2, "solvable_cases_solved": 2,
+    }
+    with pytest.raises(ValueError, match="same ordered"):
+        compare_reports(before, {**after, "scenario_digest": "d" * 64})

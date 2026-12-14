@@ -6,11 +6,10 @@ import numpy as np
 
 from geometry_dash_ai.capture.models import CapturedFrame, CaptureRegion
 from geometry_dash_ai.simulation.models import GameMode, Level, SimulationStatus, StepResult
-
-WIDTH = 320
-HEIGHT = 180
-FLOOR_Y = 145
-SCALE = 0.75
+from geometry_dash_ai.simulation.projection import FLOOR_Y as FLOOR_Y
+from geometry_dash_ai.simulation.projection import HEIGHT as HEIGHT
+from geometry_dash_ai.simulation.projection import SCALE as SCALE
+from geometry_dash_ai.simulation.projection import WIDTH as WIDTH
 
 
 def render_step(

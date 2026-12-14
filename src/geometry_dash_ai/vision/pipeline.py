@@ -6,14 +6,15 @@ from dataclasses import dataclass
 from time import monotonic_ns
 
 from geometry_dash_ai.capture.models import CapturedFrame
+from geometry_dash_ai.config.settings import AppConfig
 from geometry_dash_ai.physics.geometry import LocalGeometry
 from geometry_dash_ai.tracking.geometry import GeometryFuser
 from geometry_dash_ai.tracking.player import PlayerTracker, TrackedPlayer
 from geometry_dash_ai.tracking.scroll import ScrollEstimate, ScrollEstimator
 from geometry_dash_ai.vision.coordinates import local_geometry_from_screen
-from geometry_dash_ai.vision.geometry import ClassicalGeometryDetector
+from geometry_dash_ai.vision.geometry import ClassicalGeometryDetector, GeometryDetectorConfig
 from geometry_dash_ai.vision.models import GeometryDetection, PlayerDetection
-from geometry_dash_ai.vision.player import ClassicalPlayerDetector
+from geometry_dash_ai.vision.player import ClassicalPlayerDetector, PlayerDetectorConfig
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,3 +93,28 @@ class PerceptionPipeline:
         return PerceptionSnapshot(
             frame, player, tracked, raw_geometry, fused, local, scroll, unreliable, metrics
         )
+
+
+def build_pipeline(config: AppConfig) -> PerceptionPipeline:
+    """Construct fresh perception state from settings without opening a capture source."""
+    return PerceptionPipeline(
+        ClassicalPlayerDetector(
+            PlayerDetectorConfig(
+                config.vision.player_min_pixels,
+                config.vision.player_max_pixels,
+                config.vision.color_tolerance,
+                config.vision.cube_color,
+                config.vision.ship_color,
+            )
+        ),
+        ClassicalGeometryDetector(GeometryDetectorConfig(config.vision.geometry_min_area_px)),
+        PlayerTracker(
+            config.vision.maximum_velocity_px_s,
+            config.vision.mode_history_frames,
+            config.vision.tracker_max_missing_seconds,
+        ),
+        GeometryFuser(config.vision.geometry_cache_frames),
+        ScrollEstimator(),
+        config.vision.minimum_confidence,
+        config.planning.maximum_obstacles,
+    )

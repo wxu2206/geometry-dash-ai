@@ -6,16 +6,44 @@ import argparse
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from geometry_dash_ai.app.benchmark import run_benchmarks
-from geometry_dash_ai.app.demo import run_demo
-from geometry_dash_ai.app.doctor import run_doctor
 from geometry_dash_ai.app.ipc import LocalRuntimeFiles
-from geometry_dash_ai.app.ui import AlphaLocalWebApplication, AlphaUiUnavailable
-from geometry_dash_ai.calibrate import main as calibrate_main
-from geometry_dash_ai.config.settings import ConfigError, load_config
-from geometry_dash_ai.telemetry import configure_logging
-from geometry_dash_ai.vision.__main__ import main as observe_main
+
+if TYPE_CHECKING:
+    from geometry_dash_ai.app.benchmark import BenchmarkResult
+    from geometry_dash_ai.app.demo import DemoResult
+    from geometry_dash_ai.app.doctor import DoctorCheck
+
+
+def run_benchmarks() -> tuple[BenchmarkResult, ...]:
+    from geometry_dash_ai.app.benchmark import run_benchmarks as run
+
+    return run()
+
+
+def run_demo() -> DemoResult:
+    from geometry_dash_ai.app.demo import run_demo as run
+
+    return run()
+
+
+def run_doctor(root: Path) -> tuple[DoctorCheck, ...]:
+    from geometry_dash_ai.app.doctor import run_doctor as run
+
+    return run(root)
+
+
+def calibrate_main(argv: Sequence[str]) -> int:
+    from geometry_dash_ai.calibrate import main
+
+    return main(argv)
+
+
+def observe_main(argv: Sequence[str]) -> int:
+    from geometry_dash_ai.vision.__main__ import main
+
+    return main(argv)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -26,7 +54,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=("doctor", "calibrate", "observe", "shadow", "stop", "demo", "benchmark"),
+        choices=(
+            "doctor", "calibrate", "observe", "shadow", "stop", "demo", "benchmark", "evaluate",
+        ),
         help="omit to open the application dashboard",
     )
     return parser
@@ -34,6 +64,10 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments and arguments[0] == "evaluate":
+        from geometry_dash_ai.evaluation.cli import main as evaluate_main
+
+        return evaluate_main(arguments[1:])
     if arguments and arguments[0] in {"calibrate", "observe", "shadow"}:
         command, tail = arguments[0], arguments[1:]
         if command == "calibrate":
@@ -69,6 +103,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"({benchmark.total_ms:.2f} ms total)"
             )
         return 0
+    from geometry_dash_ai.app.ui import AlphaLocalWebApplication, AlphaUiUnavailable
+    from geometry_dash_ai.config.settings import ConfigError, load_config
+    from geometry_dash_ai.telemetry import configure_logging
+
     try:
         local = root / "config" / "local.toml"
         config = load_config(root / "config" / "default.toml", local if local.exists() else None)

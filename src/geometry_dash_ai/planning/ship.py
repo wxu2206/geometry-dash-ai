@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import product
+from itertools import islice, product
 from math import isfinite
 from time import monotonic_ns
 
@@ -133,7 +133,7 @@ def plan_ship_action(
     started = monotonic_ns()
     physics = parameters or ShipPhysicsParameters()
     planner = config or ShipPlannerConfig()
-    sequences = tuple(product((False, True), repeat=planner.segments))[: planner.maximum_candidates]
+    sequences = _candidate_sequences(planner)
     target_y = _corridor_target(state, geometry)
     evaluated = tuple(
         _candidate(state, geometry, physics, planner, tuple(sequence), target_y)
@@ -158,6 +158,26 @@ def plan_ship_action(
         unsafe,
         (monotonic_ns() - started) / 1_000_000.0,
     )
+
+
+def _candidate_sequences(config: ShipPlannerConfig) -> tuple[tuple[bool, ...], ...]:
+    sequences = tuple(product((False, True), repeat=config.segments))
+    if len(sequences) <= config.maximum_candidates:
+        return sequences
+    # Pair each release-first sequence with its hold-first complement. Put
+    # sustained inputs first so even a two-candidate budget can steer both ways.
+    release_first = sorted(
+        sequences[: len(sequences) // 2],
+        key=lambda actions: sum(
+            first != second for first, second in zip(actions, actions[1:], strict=False)
+        ),
+    )
+    interleaved = (
+        pair
+        for sequence in release_first
+        for pair in (sequence, tuple(not held for held in sequence))
+    )
+    return tuple(islice(interleaved, config.maximum_candidates))
 
 
 def _candidate(

@@ -420,25 +420,31 @@ def _collect_contacts(
     geometry: LocalGeometry,
 ) -> list[_Contact]:
     contacts: list[_Contact] = []
-    start_bounds = start.bounds
-    end_bounds = end.bounds
+    end_top = end.y + end.height
     for floor in geometry.floors:
         landing = _floor_landing_contact(start, end, floor)
         if landing is not None:
             contacts.append(landing)
     for solid in geometry.solids:
         contacts.extend(_solid_contacts(start, end, solid))
-    for spike in geometry.spikes:
-        collision_time = swept_spike_collision_time(spike, start_bounds, end_bounds)
-        if collision_time is not None:
-            contacts.append(_Contact(collision_time, CollisionType.SPIKE, spike.obstacle_id))
+    if geometry.spikes:
+        start_bounds, end_bounds = start.bounds, end.bounds
+        for spike in geometry.spikes:
+            collision_time = swept_spike_collision_time(spike, start_bounds, end_bounds)
+            if collision_time is not None:
+                contacts.append(_Contact(collision_time, CollisionType.SPIKE, spike.obstacle_id))
+    else:
+        # Preserve the AABB extent checks when no triangle sweep needs the boxes.
+        require_finite("AABB.right", end.x + end.width)
+        require_finite("AABB.top", end_top)
 
-    if end_bounds.top <= geometry.death_y:
-        denominator = start_bounds.top - end_bounds.top
+    if end_top <= geometry.death_y:
+        start_top = start.y + start.height
+        denominator = start_top - end_top
         fraction = (
             1.0
             if denominator <= 0
-            else (start_bounds.top - geometry.death_y) / denominator
+            else (start_top - geometry.death_y) / denominator
         )
         contacts.append(_Contact(max(0.0, min(1.0, fraction)), CollisionType.GAP, "gap"))
     return contacts
@@ -514,7 +520,10 @@ def _solid_contacts(start: CubeState, end: CubeState, solid: SolidRect) -> list[
                 _Contact(max(0.0, fraction), CollisionType.SOLID_SIDE, solid.obstacle_id)
             )
 
-    if end.bounds.overlaps(bounds) and not contacts:
+    if (
+        not contacts and end.x < bounds.right and end_right > bounds.x
+        and end.y < bounds.top and end_top > bounds.y
+    ):
         contacts.append(_Contact(1.0, CollisionType.SOLID_SIDE, solid.obstacle_id))
     return contacts
 
@@ -557,23 +566,28 @@ def _landing_margin(center_x: float, width: float, start_x: float, end_x: float)
 def _state_clearance(state: CubeState, geometry: LocalGeometry, relevance: float) -> float:
     if not state.alive:
         return 0.0
-    box = state.bounds
+    right = state.x + state.width
     clearance = relevance
-    for spike in geometry.spikes:
-        if spike.x <= box.right + relevance and spike.x + spike.width >= box.x - relevance:
-            clearance = min(clearance, conservative_spike_clearance(spike, box))
-    for solid in geometry.solids:
-        bounds = solid.bounds
-        if bounds.x <= box.right + relevance and bounds.right >= box.x - relevance:
-            supported = (
-                abs(box.y - bounds.top) <= 1e-7
-                and box.x < bounds.right
-                and box.right > bounds.x
-            )
-            if not supported:
-                clearance = min(clearance, aabb_distance(box, bounds))
+    if geometry.spikes or geometry.solids:
+        box = state.bounds
+        for spike in geometry.spikes:
+            if spike.x <= right + relevance and spike.x + spike.width >= state.x - relevance:
+                clearance = min(clearance, conservative_spike_clearance(spike, box))
+        for solid in geometry.solids:
+            bounds = solid.bounds
+            if bounds.x <= right + relevance and bounds.right >= state.x - relevance:
+                supported = (
+                    abs(state.y - bounds.top) <= 1e-7
+                    and state.x < bounds.right
+                    and right > bounds.x
+                )
+                if not supported:
+                    clearance = min(clearance, aabb_distance(box, bounds))
+    else:
+        require_finite("AABB.right", right)
+        require_finite("AABB.top", state.y + state.height)
     for floor in geometry.floors:
-        if floor.start_x <= box.right <= floor.end_x and floor.end_x - box.right <= relevance:
-            vertical = max(0.0, box.y - floor.height)
-            clearance = min(clearance, hypot(floor.end_x - box.right, vertical))
+        if floor.start_x <= right <= floor.end_x and floor.end_x - right <= relevance:
+            vertical = max(0.0, state.y - floor.height)
+            clearance = min(clearance, hypot(floor.end_x - right, vertical))
     return max(0.0, clearance)
