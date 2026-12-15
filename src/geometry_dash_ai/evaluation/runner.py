@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from geometry_dash_ai.config.settings import AppConfig
 from geometry_dash_ai.evaluation.reference import ReferenceSimulator
 from geometry_dash_ai.evaluation.scenarios import EvaluationScenario
+from geometry_dash_ai.evaluation.ship_probe import LOOKBACK_TICKS, probe_ship_failure
 from geometry_dash_ai.physics import (
     AABB,
     CubePhysicsParameters,
@@ -488,6 +489,7 @@ def evaluate_scenario(
     *,
     perception: PerceptionEvaluator | None = None,
     maximum_ticks: int = MAX_TICKS,
+    ship_probe: bool = False,
 ) -> Rollout:
     if mode not in (EvaluationMode.ORACLE, EvaluationMode.END_TO_END):
         raise ValueError("a rollout requires exactly one evaluation path")
@@ -533,6 +535,13 @@ def evaluate_scenario(
     recent_assessment: FrameAssessment | None = None
     recent_assessment_tick = -100
     first_false_safe: dict[str, object] | None = None
+    ship_unsafe_streak: dict[str, object] | None = None
+    ship_history: deque[tuple[int, ReferenceSimulator]] | None = (
+        deque(maxlen=LOOKBACK_TICKS) if ship_probe else None
+    )
+    streak_replay: tuple[
+        ReferenceSimulator, tuple[tuple[int, ReferenceSimulator], ...], int,
+    ] | None = None
     stages = dict(render=0.0, perception=0.0, planning=0.0, reference=0.0)
     dt = scenario.config.step_seconds
     predicted = actual = all_unsafe = None
@@ -590,6 +599,7 @@ def evaluate_scenario(
             pending = None
 
         decision = None
+        horizon = 0
         if observation is not None:
             # A cube cannot commit a jump while airborne. Reconsider on its next grounded frame.
             if observation.mode is GameMode.SHIP or observation.grounded:
@@ -669,6 +679,28 @@ def evaluate_scenario(
             last_observed_mode = observation.mode
         now_held = action in (Action.HOLD, Action.PRESS)
         if physical_mode is GameMode.SHIP:
+            if all_unsafe is True and decision is not None:
+                if ship_unsafe_streak is None:
+                    ship_unsafe_streak = {
+                        "tick": tick, "x": state.x, "y": state.y, "vy": state.vy,
+                        "horizon_ticks": horizon, "candidate_count": len(decision.candidates),
+                        "selected_actions": decision.chosen.ship_actions,
+                        "predicted_collision_tick": decision.chosen.collision_tick,
+                    }
+                    if ship_history is not None:
+                        streak_replay = (
+                            sim.fork(),
+                            tuple(
+                                (tick - past_tick, past)
+                                for past_tick, past in reversed(ship_history)
+                            ),
+                            horizon,
+                        )
+            else:
+                ship_unsafe_streak = None
+                streak_replay = None
+            if ship_history is not None:
+                ship_history.append((tick, sim.fork()))
             if now_held != held:
                 stats.counts["switches"] += 1
                 rapid = last_switch is not None and tick - last_switch <= 2
@@ -709,6 +741,10 @@ def evaluate_scenario(
                 metrics[target].counts["visits"] += 1
             held = result.state.input_held
             ship_input = ShipInputState(held, held)
+            ship_unsafe_streak = None
+            streak_replay = None
+            if ship_history is not None:
+                ship_history.clear()
             last_switch = None
             reported_bad_streak = rapid_switch_streak = 0
         if result.status is not SimulationStatus.RUNNING:
@@ -741,6 +777,19 @@ def evaluate_scenario(
         "planner_confidence": decision.confidence if decision else None,
         "first_false_safe": first_false_safe,
     }
+    if result.status is SimulationStatus.DEAD and ship_unsafe_streak is not None:
+        diagnosis["ship_unsafe_streak_start"] = ship_unsafe_streak
+    if result.status is SimulationStatus.DEAD and streak_replay is not None:
+        onset, earlier, horizon = streak_replay
+        started = perf_counter()
+        diagnosis["ship_failure_probe"] = probe_ship_failure(
+            onset, earlier, horizon, policy.ship, policy.ship_latency_ticks,
+        )
+        stages["reference"] += (perf_counter() - started) * 1000
+    elif (
+        ship_probe and result.status is SimulationStatus.DEAD and result.state.mode is GameMode.SHIP
+    ):
+        diagnosis["ship_failure_probe"] = {"classification": "no_verified_final_unsafe_streak"}
     return Rollout(
         result.status, tick + 1, metrics, tuple(transitions), tuple(confirmation_ticks),
         failure, diagnosis, stages,

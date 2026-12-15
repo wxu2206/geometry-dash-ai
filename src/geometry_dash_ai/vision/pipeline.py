@@ -66,7 +66,9 @@ class PerceptionPipeline:
 
     def process(self, frame: CapturedFrame) -> PerceptionSnapshot:
         start_ns = monotonic_ns()
-        player = self._player_detector.detect(frame, self._tracker.predicted_bounds)
+        player = self._player_detector.detect(
+            frame, self._tracker.predicted_bounds_at(frame.timestamp_ns),
+        )
         raw_geometry = self._geometry_detector.detect(frame, player)
         tracked = self._tracker.update(frame, player)
         fused = self._fuser.update(raw_geometry)

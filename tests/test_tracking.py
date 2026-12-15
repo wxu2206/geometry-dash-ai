@@ -42,6 +42,7 @@ class TrackingTests(unittest.TestCase):
         )
         result = tracker.update(reacquired_frame, reacquired)
         self.assertEqual(result.lost_seconds, 0.0)
+        self.assertEqual((result.vx, result.vy, result.ax, result.ay), (0, 0, 0, 0))
 
     def test_impossible_detection_is_treated_as_a_bounded_missing_frame(self) -> None:
         tracker = PlayerTracker(maximum_velocity_px_s=100.0)
@@ -80,9 +81,33 @@ class TrackingTests(unittest.TestCase):
         briefly_missing = tracker.update(frame(scene(include_player=False), 2, 1_200_000_000), None)
         expired_missing = tracker.update(frame(scene(include_player=False), 3, 1_500_000_000), None)
         self.assertIsNotNone(briefly_missing.bounds)
-        self.assertIsNotNone(expired_missing.bounds)
-        assert briefly_missing.bounds is not None and expired_missing.bounds is not None
-        self.assertEqual(expired_missing.bounds, briefly_missing.bounds)
+        self.assertIsNone(expired_missing.bounds)
+        self.assertIsNone(tracker.predicted_bounds)
+        self.assertIs(expired_missing.mode, PlayerMode.UNKNOWN)
+        motion_and_confidence = (expired_missing.vx, expired_missing.vy, expired_missing.confidence)
+        self.assertEqual(motion_and_confidence, (0, 0, 0))
+
+    def test_reacquisition_expires_the_old_position_and_mode_votes(self) -> None:
+        for deliver_expired_frame in (True, False):
+            with self.subTest(deliver_expired_frame=deliver_expired_frame):
+                tracker = PlayerTracker(maximum_velocity_px_s=100.0, maximum_missing_seconds=0.2)
+                for index in range(4):
+                    timestamp = 1_000_000_000 + index * 50_000_000
+                    tracker.update(frame(scene(), index, timestamp), PlayerDetection(
+                        ScreenBox(50, 100, 20, 20), PlayerMode.CUBE, 1.0, index, timestamp,
+                    ))
+                if deliver_expired_frame:
+                    tracker.update(frame(scene(include_player=False), 4, 1_400_000_000), None)
+                timestamp = 1_416_666_667
+                detection = PlayerDetection(
+                    ScreenBox(200, 50, 20, 20), PlayerMode.SHIP, 1.0, 5, timestamp,
+                )
+                reappearance = frame(scene(mode=PlayerMode.SHIP), 5, timestamp)
+                recovered = tracker.update(reappearance, detection)
+                self.assertEqual(recovered.bounds, detection.bounds)
+                self.assertIs(recovered.mode, PlayerMode.SHIP)
+                self.assertEqual((recovered.lost_frames, recovered.age_frames), (0, 1))
+                self.assertEqual((recovered.vx, recovered.vy), (0, 0))
 
     def test_mode_smoothing_rejects_one_frame_flicker_but_allows_transition(self) -> None:
         tracker = PlayerTracker(mode_history_frames=3)
@@ -101,6 +126,22 @@ class TrackingTests(unittest.TestCase):
             ScreenBox(54, 100, 20, 20), PlayerMode.SHIP, 1.0, 2, settled_frame.timestamp_ns
         )
         self.assertIs(tracker.update(settled_frame, settled_ship).mode, PlayerMode.SHIP)
+
+    def test_portal_reposition_does_not_become_vertical_velocity(self) -> None:
+        tracker = PlayerTracker(mode_history_frames=1)
+        for index, (mode, y) in enumerate((
+            (PlayerMode.CUBE, 100), (PlayerMode.CUBE, 96), (PlayerMode.SHIP, 42),
+            (PlayerMode.SHIP, 41),
+        )):
+            stamp = 1_000_000_000 + index * 16_666_667
+            bounds = ScreenBox(50 + index * 2, y, 20, 20)
+            detection = PlayerDetection(bounds, mode, 1.0, index, stamp)
+            result = tracker.update(frame(scene(), index, stamp), detection)
+            if index == 2:
+                self.assertGreater(result.vx, 0.0)
+                self.assertEqual((result.vy, result.ay), (0, 0))
+            if index == 3:
+                self.assertLess(result.vy, 0.0)
 
     def test_geometry_fuser_is_bounded(self) -> None:
         fuser = GeometryFuser(2)

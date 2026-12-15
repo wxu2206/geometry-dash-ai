@@ -18,6 +18,7 @@ class _Outcome:
     solved: bool
     collision: bool
     false_safe: int
+    false_unsafe: int = 0
 
 
 @dataclass(slots=True)
@@ -27,21 +28,23 @@ class _Trial:
     report: dict[str, object]
 
     @property
-    def rank(self) -> tuple[int, int, int]:
+    def rank(self) -> tuple[int, int, int, int]:
         return (
             sum(value.false_safe for value in self.outcomes.values()),
             sum(value.collision for value in self.outcomes.values()),
             -sum(value.solved for value in self.outcomes.values()),
+            sum(value.false_unsafe for value in self.outcomes.values()),
         )
 
     def summary(self) -> dict[str, object]:
-        false_safe, collisions, negative_solved = self.rank
+        false_safe, collisions, negative_solved, false_unsafe = self.rank
         return {
             "configuration": self.policy.record(),
             "outcomes": len(self.outcomes),
             "solved": -negative_solved,
             "collisions": collisions,
             "false_safe": false_safe,
+            "false_unsafe": false_unsafe,
             "scenario_digest": self.report["scenario_digest"],
             "gameplay_digest": self.report["gameplay_digest"],
             "timing": self.report["timing"],
@@ -84,6 +87,7 @@ def _trial(
     def collect(scenario: EvaluationScenario, path: EvaluationMode, result: Rollout) -> None:
         outcomes[scenario.case_id, path] = _Outcome(
             result.solved, result.status.value == "dead", result.false_safe,
+            sum(mode.counts["false_unsafe"] for mode in result.modes.values()),
         )
 
     report = evaluate_cases(cases, mode, policy, maximum_failures=0, observer=collect)
@@ -94,7 +98,10 @@ def _safety_regression(baseline: _Trial, candidate: _Trial) -> bool:
     if baseline.outcomes.keys() != candidate.outcomes.keys():
         raise ValueError("tuning trials must use identical case identifiers")
     return any(
-        newer.false_safe > old.false_safe or (newer.collision and not old.collision)
+        newer.false_safe > old.false_safe
+        or newer.false_unsafe > old.false_unsafe
+        or (newer.collision and not old.collision)
+        or (old.solved and not newer.solved)
         for key, old in baseline.outcomes.items()
         for newer in (candidate.outcomes[key],)
     )
@@ -127,10 +134,14 @@ def run_tuning(request: CampaignRequest, mode: EvaluationMode) -> dict[str, obje
     dev_base = _trial(development, mode, grid[0])
     trials = [_trial(development, mode, policy) for policy in grid[1:]]
     ranked = sorted(trials, key=lambda entry: (entry.rank, entry.policy.name))
-    best = ranked[0]
     output["development"] = [dev_base.summary(), *(entry.summary() for entry in ranked)]
-    if best.rank >= dev_base.rank:
-        output["reason"] = "no variant improved the development objective"
+    best = next(
+        (trial for trial in ranked
+         if trial.rank < dev_base.rank and not _safety_regression(dev_base, trial)),
+        None,
+    )
+    if best is None:
+        output["reason"] = "no variant improved development without a paired regression"
         return output
 
     valid_base = _trial(validation, mode, grid[0])
@@ -150,9 +161,7 @@ def run_tuning(request: CampaignRequest, mode: EvaluationMode) -> dict[str, obje
     holdout_base = _trial(holdout, mode, grid[0])
     holdout_candidate = _trial(holdout, mode, best.policy)
     output["holdout"] = [holdout_base.summary(), holdout_candidate.summary()]
-    if _safety_regression(holdout_base, holdout_candidate) or (
-        holdout_candidate.rank[2] > holdout_base.rank[2]
-    ):
+    if _safety_regression(holdout_base, holdout_candidate):
         output["reason"] = "candidate failed holdout safety or completion"
         return output
     output["recommendation"] = best.policy.record()

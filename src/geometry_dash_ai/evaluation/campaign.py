@@ -231,6 +231,7 @@ def evaluate_cases(
     generation: GenerationStats | None = None,
     maximum_failures: int = 20,
     observer: OutcomeObserver | None = None,
+    ship_probe: bool = False,
 ) -> dict[str, object]:
     if not isinstance(mode, EvaluationMode):
         raise ValueError("invalid evaluation mode")
@@ -255,10 +256,14 @@ def evaluate_cases(
         n_cases += 1
         if n_cases > MAX_SCENARIOS:
             raise ValueError("campaign case limit exceeded")
+        if ship_probe and n_cases > 1:
+            raise ValueError("the ship failure probe takes one replay case")
         identities.update((scenario.case_id + "\n").encode("ascii"))
         results: dict[EvaluationMode, Rollout] = {}
         for path, report in reports.items():
-            outcome = evaluate_scenario(scenario, path, policy, perception=perception)
+            outcome = evaluate_scenario(
+                scenario, path, policy, perception=perception, ship_probe=ship_probe,
+            )
             results[path] = outcome
             report.add(scenario, outcome)
             if observer is not None:

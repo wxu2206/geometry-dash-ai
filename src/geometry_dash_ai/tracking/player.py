@@ -75,6 +75,7 @@ class PlayerTracker:
         self._mode_history: deque[tuple[PlayerMode, float]] = deque(maxlen=mode_history_frames)
         self._previous: TrackedPlayer | None = None
         self._last_mode = PlayerMode.UNKNOWN
+        self._last_detection_mode: PlayerMode | None = None
 
     @property
     def maximum_missing_seconds(self) -> float:
@@ -83,6 +84,17 @@ class PlayerTracker:
     @property
     def predicted_bounds(self) -> ScreenBox | None:
         return None if self._previous is None else self._previous.bounds
+
+    def predicted_bounds_at(self, timestamp_ns: int) -> ScreenBox | None:
+        """Return a detector prior only while the track is fresh for this frame."""
+        previous = self._previous
+        if previous is None or self._track_expired(previous, timestamp_ns):
+            return None
+        return previous.bounds
+
+    def _track_expired(self, previous: TrackedPlayer, timestamp_ns: int) -> bool:
+        elapsed = (timestamp_ns - previous.timestamp_ns) / 1_000_000_000.0
+        return previous.lost_seconds + elapsed > self._maximum_missing_seconds
 
     def update(self, frame: CapturedFrame, detection: PlayerDetection | None) -> TrackedPlayer:
         if detection is not None and not isinstance(detection, PlayerDetection):
@@ -99,7 +111,17 @@ class PlayerTracker:
             if previous is None
             else (frame.timestamp_ns - previous.timestamp_ns) / 1_000_000_000.0
         )
-        if detection is None:
+        if previous is not None and self._track_expired(previous, frame.timestamp_ns):
+            # A stale position and mode can outlive an attempt. Drop that prior
+            # so the next detection can start a new track at its own location.
+            self._mode_history.clear()
+            self._last_mode = PlayerMode.UNKNOWN
+            self._last_detection_mode = None
+            tracked = (
+                self._missing(frame, previous, delta_seconds)
+                if detection is None else self._detected(detection, None, delta_seconds)
+            )
+        elif detection is None:
             tracked = self._missing(frame, previous, delta_seconds)
         elif not self._motion_is_plausible(detection, previous, delta_seconds):
             # A colour-matched UI element or particle can be a valid component
@@ -118,19 +140,20 @@ class PlayerTracker:
     ) -> TrackedPlayer:
         self._mode_history.append((detection.mode, detection.confidence))
         mode, mode_confidence = self._smoothed_mode()
-        vx = vy = 0.0
-        if previous is not None and previous.bounds is not None and delta_seconds > 0.0:
+        vx = vy = ax = ay = 0.0
+        if previous is not None and previous.bounds is not None and not previous.lost_frames:
             prior_x, prior_y = previous.bounds.center
             current_x, current_y = detection.bounds.center
             raw_vx = (current_x - prior_x) / delta_seconds
-            raw_vy = (current_y - prior_y) / delta_seconds
             vx = self._bounded_velocity(raw_vx, previous.vx)
-            vy = self._bounded_velocity(raw_vy, previous.vy)
-        confidence = min(1.0, 0.75 * detection.confidence + 0.25 * mode_confidence)
-        ax = ay = 0.0
-        if previous is not None and delta_seconds > 0.0:
             ax = self._bounded_velocity((vx - previous.vx) / delta_seconds, previous.ax)
-            ay = self._bounded_velocity((vy - previous.vy) / delta_seconds, previous.ay)
+            # A portal can reposition the player vertically in a single frame.
+            if detection.mode is self._last_detection_mode:
+                raw_vy = (current_y - prior_y) / delta_seconds
+                vy = self._bounded_velocity(raw_vy, previous.vy)
+                ay = self._bounded_velocity((vy - previous.vy) / delta_seconds, previous.ay)
+        self._last_detection_mode = detection.mode
+        confidence = min(1.0, 0.75 * detection.confidence + 0.25 * mode_confidence)
         return TrackedPlayer(
             detection.bounds,
             vx,
@@ -154,16 +177,17 @@ class PlayerTracker:
                 None, 0.0, 0.0, PlayerMode.UNKNOWN, 0.0, 0.0, frame.sequence, frame.timestamp_ns
             )
         lost = previous.lost_seconds + delta_seconds
-        confidence = max(
-            0.0,
-            previous.confidence * (0.35 if lost > self._maximum_missing_seconds else 0.85),
-        )
+        if lost > self._maximum_missing_seconds:
+            return TrackedPlayer(
+                None, 0.0, 0.0, PlayerMode.UNKNOWN, 0.0, lost, frame.sequence, frame.timestamp_ns,
+                age_frames=previous.age_frames + 1, lost_frames=previous.lost_frames + 1,
+            )
+        confidence = previous.confidence * 0.85
         mode = previous.mode if confidence >= 0.15 else PlayerMode.UNKNOWN
         bounds = previous.bounds
-        if bounds is not None and delta_seconds > 0.0 and lost <= self._maximum_missing_seconds:
+        if bounds is not None:
             # Keep the temporal prior useful during short occlusions, without
-            # extending it beyond ``maximum_missing_seconds``. Velocity is
-            # already bounded at the detection boundary.
+            # extending it beyond the reacquisition window.
             bounds = ScreenBox(
                 bounds.x + previous.vx * delta_seconds,
                 bounds.y + previous.vy * delta_seconds,

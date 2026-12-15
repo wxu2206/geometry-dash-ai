@@ -80,6 +80,24 @@ class PerceptionTests(unittest.TestCase):
             frame(scene(include_player=False), sequence=2, timestamp_ns=2_000_000_000)
         )
         self.assertTrue(eventual_missing.perception_unreliable)
+        self.assertIsNone(eventual_missing.local_geometry)
+
+    def test_expired_position_cannot_bias_detection_toward_a_decoy(self) -> None:
+        pipeline = PerceptionPipeline(
+            self.player_detector,
+            self.geometry_detector,
+            PlayerTracker(),
+            GeometryFuser(),
+            ScrollEstimator(),
+        )
+        pipeline.process(frame(scene()))
+        reappearance = scene(mode=PlayerMode.SHIP, player_x=200, player_y=64)
+        reappearance[116:140, 52:72] = (255, 60, 200)
+        snapshot = pipeline.process(frame(reappearance, sequence=1, timestamp_ns=2_000_000_000))
+        self.assertIsNotNone(snapshot.raw_player)
+        assert snapshot.raw_player is not None
+        self.assertEqual(snapshot.raw_player.bounds.x, 200)
+        self.assertIs(snapshot.tracked_player.mode, PlayerMode.SHIP)
 
     def test_local_geometry_never_exceeds_planner_limit(self) -> None:
         pipeline = PerceptionPipeline(

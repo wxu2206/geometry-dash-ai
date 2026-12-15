@@ -97,6 +97,20 @@ def test_ship_latency_is_deterministic_across_paired_reference_replays() -> None
         EvaluationConfig(ship_latency_ticks=13)
 
 
+def test_ship_failure_preserves_onset_of_final_unsafe_candidate_streak() -> None:
+    scene = generate_scenario(
+        202, ScenarioSplit.DEVELOPMENT, ScenarioCategory.ALTERNATING_OBSTACLES, 0,
+    )
+    result = evaluate_scenario(scene, EvaluationMode.ORACLE)
+    assert result.status is SimulationStatus.DEAD
+    start = result.diagnostics["ship_unsafe_streak_start"]
+    assert start["tick"] < result.diagnostics["tick"]
+    assert start["x"] < result.diagnostics["x"]
+    assert start["candidate_count"] == 8
+    assert 1 <= start["predicted_collision_tick"] <= start["horizon_ticks"]
+    assert result.false_safe == 0
+
+
 @pytest.mark.parametrize("delay", [0, 3, 6, 9, 12])
 def test_evaluation_input_history_matches_independent_reference(delay: int) -> None:
     from geometry_dash_ai.simulation.models import Action
@@ -183,6 +197,7 @@ def test_ship_metrics_do_not_count_cube_landings() -> None:
     ["--tune", "--count", "31"], ["--tune", "--split", "holdout"],
     ["--ship-latency-ticks", "13"], ["--ship-latency-ticks", "-1"],
     ["--tune", "--ship-latency-ticks", "3"],
+    ["--ship-probe"], ["--ship-probe", "--replay", "case", "--max-failures", "0"],
 ])
 def test_cli_rejects_malformed_or_unbounded_inputs(args, capsys) -> None:
     with pytest.raises(SystemExit) as exc:
@@ -215,8 +230,12 @@ def test_tuning_grid_is_bounded_and_gates_per_case_safety() -> None:
     before = _Trial(variants[0], {("a", mode): _Outcome(True, False, 0)}, {})
     unsafe = _Trial(variants[1], {("a", mode): _Outcome(True, False, 1)}, {})
     collision = _Trial(variants[1], {("a", mode): _Outcome(False, True, 0)}, {})
+    false_alarm = _Trial(variants[1], {("a", mode): _Outcome(True, False, 0, 1)}, {})
+    timeout = _Trial(variants[1], {("a", mode): _Outcome(False, False, 0)}, {})
     assert _safety_regression(before, unsafe)
     assert _safety_regression(before, collision)
+    assert _safety_regression(before, false_alarm)
+    assert _safety_regression(before, timeout)
     assert not _safety_regression(unsafe, before)
     with pytest.raises(ValueError):
         _safety_regression(before, _Trial(variants[1], {}, {}))
@@ -251,6 +270,36 @@ def test_tuning_opens_holdout_only_after_validation(failed_split) -> None:
     assert ("holdout" in result) == (failed_split is not ScenarioSplit.VALIDATION)
     assert (ScenarioSplit.HOLDOUT in case_requests) == ("holdout" in result)
     assert (result["recommendation"] is not None) == (failed_split is None)
+
+
+def test_tuning_selects_next_variant_when_top_ranked_loses_a_case() -> None:
+    baseline, risky, steady = (
+        EvaluationConfig(name=name) for name in ("baseline", "risky", "steady")
+    )
+    scores = {
+        baseline.name: (_Outcome(True, False, 0), _Outcome(False, True, 2)),
+        risky.name: (_Outcome(False, True, 0), _Outcome(True, False, 0)),
+        steady.name: (_Outcome(True, False, 0), _Outcome(True, False, 1)),
+    }
+
+    def trial(scenarios, mode, policy):
+        outcomes = {
+            (scene.case_id, mode): score
+            for scene, score in zip(scenarios, scores[policy.name], strict=True)
+        }
+        return _Trial(policy, outcomes, {
+            "scenario_digest": "sandbox", "gameplay_digest": policy.name, "timing": {},
+        })
+
+    request = CampaignRequest(2, 71, ScenarioSplit.DEVELOPMENT, (ScenarioCategory.FLAT,))
+    with (
+        patch("geometry_dash_ai.evaluation.tuning.parameter_grid", return_value=(
+            baseline, risky, steady,
+        )),
+        patch("geometry_dash_ai.evaluation.tuning._trial", side_effect=trial),
+    ):
+        result = run_tuning(request, EvaluationMode.ORACLE)
+    assert result["recommendation"] == steady.record()
 
 
 def test_offline_calibration_reduces_reserved_arc_error_and_recovers() -> None:

@@ -43,9 +43,14 @@ detector's output remains screen-space and carries its own confidence.
 
 `PlayerTracker` uses monotonic timestamps, smooths finite velocity and acceleration,
 rejects non-increasing timestamps and detections that require an impossible speed,
-then predicts briefly through misses with confidence decay. It records age/lost
-frames and smooths cube/ship mode votes. This prevents a distant colour-matched
-particle or UI component from becoming an abrupt planner position. `ScrollEstimator` tracks geometry
+then predicts briefly through misses with confidence decay. Rejecting implausible
+motion keeps distant colour-matched particles and UI elements from suddenly
+replacing the player track. The tracker records age and lost frames and smooths
+cube and ship mode votes. Reacquisition starts a fresh motion estimate. Once the
+reacquisition window expires, the tracker discards the old position and mode votes
+so a player can reappear elsewhere in the frame. A detected mode change resets
+vertical motion because a portal may shift the player between frames.
+`ScrollEstimator` tracks geometry
 anchors rather than player movement and pairs only bounded, compatible,
 nearest same-kind anchors, so newly entering edge geometry cannot be mistaken
 for a huge scroll jump. `GeometryFuser` retains a bounded history and blends

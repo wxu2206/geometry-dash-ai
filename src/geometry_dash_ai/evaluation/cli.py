@@ -69,6 +69,10 @@ def _parser() -> argparse.ArgumentParser:
     )
     routes = parser.add_mutually_exclusive_group()
     routes.add_argument("--replay", metavar="CASE_ID")
+    parser.add_argument(
+        "--ship-probe", action="store_true",
+        help="probe a single replay's final unsafe ship streak with the independent simulator",
+    )
     routes.add_argument("--tune", action="store_true")
     routes.add_argument("--verify-calibration", action="store_true")
     return parser
@@ -113,7 +117,8 @@ def _format_human(report: Mapping[str, object]) -> str:
                 config = cast(dict[str, object], trial["configuration"])
                 rows.append(
                     f"  {config['name']}  {trial['solved']}/{trial['outcomes']} solved, "
-                    f"{trial['collisions']} collisions, {trial['false_safe']} false-safe"
+                    f"{trial['collisions']} collisions, {trial['false_safe']} false-safe, "
+                    f"{trial['false_unsafe']} false-unsafe"
                 )
         recommendation = cast(dict[str, object] | None, report.get("recommendation"))
         rows.append(f"Recommendation  {recommendation['name'] if recommendation else 'none'}")
@@ -171,11 +176,20 @@ def _format_human(report: Mapping[str, object]) -> str:
     examples = cast(list[dict[str, object]], report["failure_examples"])
     if examples:
         rows.append("")
-        rows.extend(
-            f"  Replay {example['case_id']} ({example['path']}, "
-            f"{example['failure'] or 'false-safe decision'})"
-            for example in examples
-        )
+        for example in examples:
+            rows.append(
+                f"  Replay {example['case_id']} ({example['path']}, "
+                f"{example['failure'] or 'false-safe decision'})"
+            )
+            diagnostics = cast(dict[str, object], example["diagnostics"])
+            probe = diagnostics.get("ship_failure_probe")
+            if isinstance(probe, dict):
+                rows.append(f"    Ship failure probe  {probe['classification'].replace('_', ' ')}")
+                if "witness_lookback_ticks" in probe:
+                    rows.append(
+                        f"    {probe['witness_family'].replace('_', ' ')} witness  "
+                        f"{probe['witness_lookback_ticks']} ticks before the streak"
+                    )
     if report["omitted_failure_examples"]:
         rows.append(f"Omitted diagnostic examples {report['omitted_failure_examples']}")
     timing = cast(dict[str, float], report["timing"])
@@ -192,6 +206,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("argument count or length exceeds the evaluation limit")
     args = parser.parse_args(arguments)
     try:
+        if args.ship_probe and (args.replay is None or args.max_failures == 0):
+            raise ValueError("the ship failure probe requires one replay and retained diagnostics")
         mode = EvaluationMode(args.mode)
         policies = {item.name: item for item in parameter_grid(mode)}
         if args.policy not in policies:
@@ -224,8 +240,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError("replay takes scenario selection from its case identifier")
             report = evaluate_cases(
                 (replay_scenario(args.replay),), mode, policy, maximum_failures=args.max_failures,
+                ship_probe=args.ship_probe,
             )
-            report["request"] = {"replay": args.replay, "mode": mode.value}
+            request_record: dict[str, object] = {"replay": args.replay, "mode": mode.value}
+            if args.ship_probe:
+                request_record["ship_probe"] = True
+            report["request"] = request_record
         else:
             if args.tune and (
                 args.split is not None or args.policy != "baseline" or args.ship_latency_ticks
