@@ -383,6 +383,8 @@ class RuntimeSupervisor:
             self.limits.decision_maximum_age_ms * 1_000_000.0
         )
         started = self._clock_ns()
+        should_tap = False
+        desired_hold: bool | None = None
         if snapshot.tracked_player.mode is PlayerMode.CUBE:
             cube_decision = preview_cube_plan(
                 snapshot,
@@ -408,7 +410,7 @@ class RuntimeSupervisor:
                 cube_decision.jump_delay_frames is not None
                 and cube_decision.jump_delay_frames <= latency_frames
             ):
-                self._controller.tap(now_ns, deadline)
+                should_tap = True
                 self._predicted_action = (
                     "JUMP NOW"
                     if cube_decision.jump_delay_frames == 0
@@ -424,15 +426,22 @@ class RuntimeSupervisor:
             ship_decision = self._ship_decision(snapshot)
             self._ship_shadow = ship_decision
             self._cube_shadow = None
-            self._controller.set_held(ship_decision.hold, now_ns, deadline)
+            desired_hold = ship_decision.hold
             self._planner_confidence = ship_decision.confidence
             self._predicted_action = "HOLD" if ship_decision.hold else "RELEASE"
             self._risk = "collision" if ship_decision.all_candidates_unsafe else "safe"
         else:
             raise RuntimeError("unknown game mode")
         finished = self._update_planner_rate(started)
-        if finished - started > int(self.limits.decision_maximum_age_ms * 1_000_000.0):
+        if (
+            finished - started > int(self.limits.decision_maximum_age_ms * 1_000_000.0)
+            or finished > deadline
+        ):
             raise RuntimeError("planner missed its real-time deadline")
+        if should_tap:
+            self._controller.tap(finished, deadline)
+        elif desired_hold is not None:
+            self._controller.set_held(desired_hold, finished, deadline)
 
     def _update_planner_rate(self, started_ns: int) -> int:
         finished = self._clock_ns()
@@ -456,7 +465,7 @@ class RuntimeSupervisor:
         state = ShipState(
             0.0,
             0.0,
-            max(20.0, abs(snapshot.scroll.speed_px_s)),
+            max(20.0, player.vx - snapshot.scroll.speed_px_s),
             -player.vy,
             player.bounds.width,
             player.bounds.height,

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from itertools import islice, product
-from math import isfinite
+from math import ceil, floor, isfinite
 from time import monotonic_ns
 
 from geometry_dash_ai.physics.geometry import LocalGeometry, require_finite
 from geometry_dash_ai.physics.ship import (
+    MAX_SHIP_STEPS,
+    ShipInputState,
     ShipPhysicsParameters,
     ShipState,
     ShipTrajectory,
@@ -72,6 +74,9 @@ class ShipDecision:
     confidence: float
     all_candidates_unsafe: bool
     planning_latency_ms: float
+    horizon_steps: int = 0
+    clearance_reserve: float = 0.0
+    selected_candidate_index: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.hold, bool):
@@ -83,7 +88,7 @@ class ShipDecision:
             or any(not isinstance(candidate, ShipCandidate) for candidate in self.candidates)
         ):
             raise ValueError("ship decision candidates are invalid")
-        for name in ("selected_score", "confidence", "planning_latency_ms"):
+        for name in ("selected_score", "confidence", "planning_latency_ms", "clearance_reserve"):
             value = getattr(self, name)
             if (
                 not isinstance(value, (int, float))
@@ -93,6 +98,18 @@ class ShipDecision:
                 raise ValueError(f"ship decision {name} must be finite")
         if not 0.0 <= self.confidence <= 1.0 or self.planning_latency_ms < 0.0:
             raise ValueError("ship decision confidence or latency is invalid")
+        if (
+            type(self.horizon_steps) is not int or not 0 <= self.horizon_steps <= MAX_SHIP_STEPS
+            or self.clearance_reserve < 0.0
+        ):
+            raise ValueError("ship decision horizon or clearance reserve is invalid")
+        if self.selected_candidate_index is not None:
+            index = self.selected_candidate_index
+            if type(index) is not int or not 0 <= index < len(self.candidates):
+                raise ValueError("ship selected candidate index is invalid")
+            winner = self.candidates[index]
+            if winner.actions[0] is not self.hold or winner.score != self.selected_score:
+                raise ValueError("ship selected candidate index disagrees with the decision")
         if not isinstance(self.all_candidates_unsafe, bool):
             raise ValueError("ship decision unsafe metadata is invalid")
         if self.all_candidates_unsafe != all(
@@ -114,12 +131,24 @@ class ShipDecision:
         if not isfinite(selected.score):
             raise ValueError("ship decision selected score is invalid")
 
+    @property
+    def selected_candidate(self) -> ShipCandidate:
+        if self.selected_candidate_index is not None:
+            return self.candidates[self.selected_candidate_index]
+        return next(
+            candidate for candidate in self.candidates
+            if candidate.actions[0] is self.hold
+            and abs(candidate.score - self.selected_score) <= 1e-7
+        )
+
 
 def plan_ship_action(
     state: ShipState,
     geometry: LocalGeometry,
     parameters: ShipPhysicsParameters | None = None,
     config: ShipPlannerConfig | None = None,
+    *,
+    input_state: ShipInputState | None = None,
 ) -> ShipDecision:
     """Evaluate a bounded binary action family and execute only its first segment."""
     if not isinstance(state, ShipState):
@@ -130,26 +159,50 @@ def plan_ship_action(
         raise ValueError("ship physics parameters are invalid")
     if config is not None and not isinstance(config, ShipPlannerConfig):
         raise ValueError("ship planner config is invalid")
+    if input_state is not None and not isinstance(input_state, ShipInputState):
+        raise ValueError("ship input history is invalid")
     started = monotonic_ns()
     physics = parameters or ShipPhysicsParameters()
     planner = config or ShipPlannerConfig()
+    controls = input_state or ShipInputState(state.held, state.held)
     sequences = _candidate_sequences(planner)
     target_y = _corridor_target(state, geometry)
+    clearance_reserve = max(geometry.uncertainty, 1.0 - state.confidence) * min(
+        12.0, state.height * 0.25,
+    )
+    nominal_steps = planner.segments * planner.segment_steps
+    response_steps = ceil(physics.response_latency_seconds / physics.time_step - 1e-9)
+    # Retain enough time for delayed commands where the configured and hard
+    # limits permit it. The nominal schedule remains unchanged for zero delay.
+    horizon_limit = floor(physics.horizon_seconds / physics.time_step + 1e-9)
+    horizon_steps = max(nominal_steps, min(
+        MAX_SHIP_STEPS, horizon_limit, nominal_steps + response_steps,
+    ))
     evaluated = tuple(
-        _candidate(state, geometry, physics, planner, tuple(sequence), target_y)
+        _candidate(
+            state, geometry, physics, planner, sequence, target_y, controls,
+            horizon_steps - nominal_steps, clearance_reserve,
+        )
         for sequence in sequences
     )
-    selected = max(evaluated, key=lambda item: (item.trajectory.survived, item.score))
+    selected = max(evaluated, key=lambda item: _candidate_rank(item, clearance_reserve))
     # Preserve current action unless switching earns a meaningful advantage.
     current = max(
-        (item for item in evaluated if item.actions[0] is state.held),
-        key=lambda item: (item.trajectory.survived, item.score),
+        (item for item in evaluated if item.actions[0] is controls.commanded_held),
+        key=lambda item: _candidate_rank(item, clearance_reserve),
         default=selected,
     )
-    if current.trajectory.survived and current.score + planner.hysteresis_margin >= selected.score:
+    if (
+        current.trajectory.survived
+        and _candidate_rank(current, clearance_reserve)[:2]
+        == _candidate_rank(selected, clearance_reserve)[:2]
+        and current.score + planner.hysteresis_margin >= selected.score
+    ):
         selected = current
     unsafe = not any(item.trajectory.survived for item in evaluated)
     confidence = (1.0 - geometry.uncertainty) * (1.0 if selected.trajectory.survived else 0.25)
+    if clearance_reserve > 0.0 and selected.trajectory.survived:
+        confidence *= min(1.0, selected.trajectory.minimum_clearance / clearance_reserve)
     return ShipDecision(
         selected.actions[0],
         evaluated,
@@ -157,7 +210,15 @@ def plan_ship_action(
         max(0.0, min(1.0, confidence * state.confidence)),
         unsafe,
         (monotonic_ns() - started) / 1_000_000.0,
+        horizon_steps,
+        clearance_reserve,
+        evaluated.index(selected),
     )
+
+
+def _candidate_rank(candidate: ShipCandidate, reserve: float) -> tuple[bool, bool, float]:
+    survived = candidate.trajectory.survived
+    return survived, survived and candidate.trajectory.minimum_clearance >= reserve, candidate.score
 
 
 def _candidate_sequences(config: ShipPlannerConfig) -> tuple[tuple[bool, ...], ...]:
@@ -166,15 +227,24 @@ def _candidate_sequences(config: ShipPlannerConfig) -> tuple[tuple[bool, ...], .
         return sequences
     # Pair each release-first sequence with its hold-first complement. Put
     # sustained inputs first so even a two-candidate budget can steer both ways.
-    release_first = sorted(
-        sequences[: len(sequences) // 2],
+    sustained = (False,) * config.segments
+    # Keep both early and late switches available under a limited budget.
+    boundaries = sorted(
+        range(1, config.segments), key=lambda index: (min(index, config.segments - index), index),
+    )
+    single_switches = tuple(
+        (False,) * boundary + (True,) * (config.segments - boundary) for boundary in boundaries
+    )
+    regular = sorted(
+        (sequence for sequence in sequences[: len(sequences) // 2]
+         if sequence != sustained and sequence not in single_switches),
         key=lambda actions: sum(
             first != second for first, second in zip(actions, actions[1:], strict=False)
         ),
     )
     interleaved = (
         pair
-        for sequence in release_first
+        for sequence in (sustained, *single_switches, *regular)
         for pair in (sequence, tuple(not held for held in sequence))
     )
     return tuple(islice(interleaved, config.maximum_candidates))
@@ -187,10 +257,17 @@ def _candidate(
     config: ShipPlannerConfig,
     actions: tuple[bool, ...],
     target_y: float,
+    controls: ShipInputState,
+    tail_steps: int,
+    clearance_reserve: float,
 ) -> ShipCandidate:
-    trajectory = simulate_ship_trajectory(state, geometry, physics, actions, config.segment_steps)
+    trajectory = simulate_ship_trajectory(
+        state, geometry, physics, actions, config.segment_steps,
+        input_state=controls, tail_steps=tail_steps,
+    )
     switches = sum(
-        first != second for first, second in zip((state.held, *actions), actions, strict=False)
+        first != second
+        for first, second in zip((controls.commanded_held, *actions), actions, strict=False)
     )
     terminal = trajectory.samples[-1]
     center_cost = abs(terminal.y - target_y) * 0.5
@@ -199,7 +276,7 @@ def _candidate(
         + min(trajectory.minimum_clearance, 250.0) * 4.0
         - switches * config.switch_penalty
         - center_cost
-        - geometry.uncertainty * 500.0
+        - max(0.0, clearance_reserve - trajectory.minimum_clearance) * 20.0
     )
     return ShipCandidate(actions, trajectory, score)
 

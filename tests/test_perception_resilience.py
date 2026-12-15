@@ -7,7 +7,7 @@ import numpy as np
 from geometry_dash_ai.simulation import Simulator, scenario_catalog
 from geometry_dash_ai.simulation.render import render_step
 from geometry_dash_ai.vision import ClassicalGeometryDetector, ClassicalPlayerDetector
-from tests.visual_fixtures import frame, scene
+from tests.visual_fixtures import FLOOR_Y, frame, scene
 
 
 class PerceptionResilienceTests(unittest.TestCase):
@@ -55,6 +55,23 @@ class PerceptionResilienceTests(unittest.TestCase):
         detected_player = self.player_detector.detect(frame(image))
         geometry = self.geometry_detector.detect(frame(image), detected_player)
         self.assertEqual(geometry.spikes, ())
+
+    def test_flat_red_silhouette_does_not_split_into_spikes(self) -> None:
+        image = scene(include_spike=False)
+        image[FLOOR_Y - 16 : FLOOR_Y - 9, 150:198] = (250, 45, 35)
+        image[FLOOR_Y - 9 : FLOOR_Y, 167:181] = (250, 45, 35)
+        self.assertEqual(self.geometry_detector.detect(frame(image), None).spikes, ())
+
+    def test_clipped_far_bank_is_floor_while_interior_strip_is_not(self) -> None:
+        image = scene(include_block=False, include_player=False, include_spike=False)
+        image[FLOOR_Y : FLOOR_Y + 5, 190:] = (18, 24, 40)
+        image[FLOOR_Y : FLOOR_Y + 5, 200:216] = (210, 210, 210)
+        image[FLOOR_Y : FLOOR_Y + 5, 304:] = (210, 210, 210)
+        geometry = self.geometry_detector.detect(frame(image), None)
+        self.assertEqual(
+            [(floor.x, floor.right) for floor in geometry.floors], [(0, 130), (304, 320)]
+        )
+        self.assertTrue(any(solid.x == 200 and solid.width == 16 for solid in geometry.solids))
 
     def test_adjacent_triple_spikes_remain_three_hazards_after_rendering(self) -> None:
         scenario = next(item for item in scenario_catalog() if item.name == "triple_spike")

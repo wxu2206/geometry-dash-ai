@@ -137,6 +137,90 @@ class CubePhysicsTests(unittest.TestCase):
         assert result.collision is not None
         self.assertIs(result.collision.collision_type, CollisionType.GAP)
 
+    def test_cube_below_a_far_bank_hits_its_leading_face(self) -> None:
+        geometry = LocalGeometry(floors=(FloorSegment(25.5, 100.0, 0.0, "far-bank"),))
+        initial = cube_state(y=-3.0, grounded=False)
+        result = simulate_cube_trajectory(
+            initial, geometry, self.physics, self.physics.time_step, None
+        )
+
+        assert result.collision is not None
+        self.assertIs(result.collision.collision_type, CollisionType.SOLID_SIDE)
+        self.assertEqual(result.collision.obstacle_id, "far-bank")
+        self.assertAlmostEqual(result.collision.x, 1.5)
+        self.assertAlmostEqual(result.collision.time, self.physics.time_step / 2)
+
+    def test_cube_above_a_far_bank_can_land_on_it(self) -> None:
+        geometry = LocalGeometry(floors=(FloorSegment(25.5, 100.0, 0.0, "far-bank"),))
+        initial = cube_state(y=2.0, vy=-150.0, grounded=False)
+        result = simulate_cube_trajectory(
+            initial, geometry, self.physics, self.physics.time_step, None
+        )
+
+        self.assertTrue(result.survived_horizon)
+        self.assertEqual([landing.obstacle_id for landing in result.landings], ["far-bank"])
+
+    def test_floor_clipped_at_viewport_left_has_no_forward_edge_contact(self) -> None:
+        geometry = LocalGeometry(floors=(FloorSegment(0.0, 100.0, 0.0, "clipped-floor"),))
+        initial = cube_state(y=-3.0, grounded=False)
+        result = simulate_cube_trajectory(
+            initial, geometry, self.physics, self.physics.time_step, None
+        )
+
+        self.assertIsNone(result.collision)
+
+    def test_cube_falls_only_after_leaving_support_inside_tick(self) -> None:
+        surfaces = (
+            LocalGeometry(floors=(FloorSegment(-30, 1.5),)),
+            LocalGeometry(solids=(SolidRect(AABB(-30, -5, 31.5, 5)),)),
+        )
+        remaining = self.physics.time_step / 2
+        for geometry in surfaces:
+            with self.subTest(geometry=geometry):
+                result = simulate_cube_trajectory(
+                    cube_state(), geometry, self.physics, self.physics.time_step, None
+                )
+                end = result.samples[-1]
+                self.assertTrue(result.survived_horizon)
+                self.assertFalse(end.grounded)
+                self.assertAlmostEqual(end.x, 3.0)
+                self.assertAlmostEqual(end.y, 0.5 * self.physics.gravity * remaining**2)
+                self.assertAlmostEqual(end.vy, self.physics.gravity * remaining)
+
+    def test_cube_lands_before_leaving_a_short_support_in_same_tick(self) -> None:
+        geometry = LocalGeometry(floors=(FloorSegment(-30, 1.5),))
+        result = simulate_cube_trajectory(
+            cube_state(y=0.1, vy=-120.0, grounded=False),
+            geometry,
+            self.physics,
+            self.physics.time_step,
+            None,
+        )
+
+        self.assertEqual(len(result.landings), 1)
+        self.assertLess(result.landings[0].time, self.physics.time_step / 2)
+        self.assertFalse(result.samples[-1].grounded)
+        self.assertAlmostEqual(result.samples[-1].y, 0.5 * self.physics.gravity * (1 / 120) ** 2)
+
+    def test_cube_can_hit_spike_after_landing_in_same_tick(self) -> None:
+        geometry = LocalGeometry(
+            floors=(FloorSegment(-30, 100),),
+            spikes=(Spike(26, 0, 4, 4, "post-landing-spike"),),
+        )
+        result = simulate_cube_trajectory(
+            cube_state(y=0.1, vy=-120, grounded=False),
+            geometry,
+            self.physics,
+            self.physics.time_step,
+            None,
+        )
+
+        self.assertEqual(len(result.landings), 1)
+        assert result.collision is not None
+        self.assertIs(result.collision.collision_type, CollisionType.SPIKE)
+        self.assertEqual(result.collision.obstacle_id, "post-landing-spike")
+        self.assertLess(result.landings[0].time, result.collision.time)
+
     def test_jump_can_land_between_spike_groups(self) -> None:
         geometry = LocalGeometry(
             floors=(FloorSegment(-100.0, 1_000.0),),

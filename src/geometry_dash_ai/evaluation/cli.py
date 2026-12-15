@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import cast
 
 from geometry_dash_ai.evaluation.campaign import (
@@ -58,6 +59,10 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--mode", choices=list(EvaluationMode), default=EvaluationMode.BOTH)
     parser.add_argument("--policy", default="baseline", help="named synthetic configuration")
+    parser.add_argument(
+        "--ship-latency-ticks", type=lambda raw: _bounded_integer(0, 12, raw), default=0,
+        help="synthetic ship actuation delay in 60 Hz ticks",
+    )
     parser.add_argument("--format", choices=("text", "json"), default="text")
     parser.add_argument(
         "--max-failures", type=lambda raw: _bounded_integer(0, MAX_FAILURES, raw), default=20,
@@ -191,7 +196,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         policies = {item.name: item for item in parameter_grid(mode)}
         if args.policy not in policies:
             raise ValueError(f"unknown policy {args.policy!r}; choose from {', '.join(policies)}")
-        policy = policies[args.policy]
+        policy = replace(policies[args.policy], ship_latency_ticks=args.ship_latency_ticks)
         group = ScenarioGroup(args.group)
         categories = categories_for_group(group)
         if args.category is not None:
@@ -206,7 +211,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             or maximum is not Difficulty.POTENTIALLY_IMPOSSIBLE
         )
         if args.verify_calibration:
-            if has_filter or args.split or args.count is not None or args.policy != "baseline":
+            if (
+                has_filter or args.split or args.count is not None
+                or args.policy != "baseline" or args.ship_latency_ticks
+            ):
                 raise ValueError("calibration verification accepts seed and output format only")
             from geometry_dash_ai.evaluation.calibration import verify_calibration
 
@@ -219,7 +227,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             report["request"] = {"replay": args.replay, "mode": mode.value}
         else:
-            if args.tune and (args.split is not None or args.policy != "baseline"):
+            if args.tune and (
+                args.split is not None or args.policy != "baseline" or args.ship_latency_ticks
+            ):
                 raise ValueError("tuning controls its own split and policy selection")
             count = args.count if args.count is not None else (
                 6 if args.tune else len(ScenarioCategory)

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from math import ceil, floor
+from statistics import median
 from time import perf_counter
 from typing import TYPE_CHECKING
 
@@ -22,6 +23,7 @@ from geometry_dash_ai.physics import (
     SolidRect,
     Spike,
 )
+from geometry_dash_ai.physics.ship import ShipInputState, ShipPhysicsParameters
 from geometry_dash_ai.planning.cube import CubePlannerConfig, plan_cube_action
 from geometry_dash_ai.planning.ship import ShipPlannerConfig, plan_ship_action
 from geometry_dash_ai.simulation.models import Action, GameMode, SimulationStatus, StepResult
@@ -73,6 +75,11 @@ class EvaluationConfig:
     app: AppConfig = field(default_factory=AppConfig)
     cube: CubePlannerConfig = field(default_factory=CubePlannerConfig)
     ship: ShipPlannerConfig = field(default_factory=ShipPlannerConfig)
+    ship_latency_ticks: int = 0
+
+    def __post_init__(self) -> None:
+        if type(self.ship_latency_ticks) is not int or not 0 <= self.ship_latency_ticks <= 12:
+            raise ValueError("ship latency must be within 0..12 ticks")
 
     def record(self) -> dict[str, object]:
         return {
@@ -80,6 +87,7 @@ class EvaluationConfig:
             "vision": asdict(self.app.vision),
             "cube": asdict(self.cube),
             "ship": asdict(self.ship),
+            "ship_latency_ticks": self.ship_latency_ticks,
         }
 
 
@@ -103,7 +111,8 @@ class _Candidate:
 
     def action(self, tick: int, segment_steps: int) -> Action:
         if self.ship_actions:
-            return Action.HOLD if self.ship_actions[tick // segment_steps] else Action.RELEASE
+            segment = min(tick // segment_steps, len(self.ship_actions) - 1)
+            return Action.HOLD if self.ship_actions[segment] else Action.RELEASE
         return Action.PRESS if self.jump_delay == tick else Action.RELEASE
 
 
@@ -274,6 +283,7 @@ def _oracle(scenario: EvaluationScenario, result: StepResult) -> _Observation:
 
 def _plan(
     observation: _Observation, held: bool, dt: float, config: EvaluationConfig,
+    input_state: ShipInputState | None = None,
 ) -> _Decision:
     obs = observation
     if obs.mode is GameMode.CUBE:
@@ -298,21 +308,25 @@ def _plan(
         )
 
     ship = ShipState(0, 0, obs.vx, obs.vy, obs.width, obs.height, held, obs.confidence)
-    plan_ship = plan_ship_action(ship, obs.geometry, config=config.ship)
-    selected_index = next(
-        index for index, candidate in enumerate(plan_ship.candidates)
-        if candidate.actions[0] == plan_ship.hold and candidate.score == plan_ship.selected_score
+    plan_ship = plan_ship_action(
+        ship, obs.geometry,
+        parameters=ShipPhysicsParameters(
+            time_step=dt, response_latency_seconds=config.ship_latency_ticks * dt,
+        ),
+        config=config.ship, input_state=input_state,
     )
+    selected_index = plan_ship.candidates.index(plan_ship.selected_candidate)
     ship_candidates = tuple(
         _Candidate(
             None, candidate.actions,
-            None if candidate.trajectory.survived else len(candidate.trajectory.samples) - 1,
+            None if candidate.trajectory.collision_time_seconds is None else
+            ceil(candidate.trajectory.collision_time_seconds / dt - 1e-8),
         )
         for candidate in plan_ship.candidates
     )
     return _Decision(
         ship_candidates[selected_index], ship_candidates,
-        config.ship.segments * config.ship.segment_steps, config.ship.segment_steps,
+        plan_ship.horizon_steps, config.ship.segment_steps,
         plan_ship.confidence,
     )
 
@@ -412,6 +426,7 @@ def _assess_forecast(
 def _counterfactuals(
     scenario: EvaluationScenario, result: StepResult, simulator: ReferenceSimulator,
     observed: _Observation, held: bool, config: EvaluationConfig, horizon: int,
+    input_state: ShipInputState | None = None,
 ) -> dict[str, object]:
     truth = _oracle(scenario, result)
     diagnostics: dict[str, object] = {}
@@ -420,7 +435,7 @@ def _counterfactuals(
         ("true_geometry", replace(observed, geometry=truth.geometry)),
         ("both", truth),
     ):
-        alternative = _plan(inputs, held, scenario.config.step_seconds, config)
+        alternative = _plan(inputs, held, scenario.config.step_seconds, config, input_state)
         diagnostics[label] = {
             "reference_safe": _reference_safe(
                 simulator, alternative.chosen, horizon, alternative.segment_steps, 16,
@@ -479,7 +494,10 @@ def evaluate_scenario(
     if type(maximum_ticks) is not int or not 1 <= maximum_ticks <= MAX_TICKS:
         raise ValueError("tick limit is outside bounds")
     policy = config or EvaluationConfig()
-    sim = ReferenceSimulator(scenario.level, scenario.config, scenario.initial_state)
+    sim = ReferenceSimulator(
+        scenario.level, scenario.config, scenario.initial_state,
+        ship_response_ticks=policy.ship_latency_ticks,
+    )
     result = sim.reset()
     vision = mode is EvaluationMode.END_TO_END
     if vision:
@@ -504,6 +522,9 @@ def evaluate_scenario(
     last_observed_mode: GameMode | None = None
     prior_jump_target: int | None = None
     held = result.state.input_held
+    ship_input = ShipInputState(held, held)
+    speed_history: deque[float] = deque(maxlen=7)
+    speed_mode: GameMode | None = None
     last_switch: int | None = None
     reported_bad_streak = rapid_switch_streak = 0
     gaps_reached: set[int] = set()
@@ -551,6 +572,15 @@ def evaluate_scenario(
                 observed.mode, observed.geometry, observed.width, observed.height,
                 observed.vx, observed.vy, observed.grounded, observed.confidence,
             ) if observed is not None else None
+            if observation is None:
+                speed_history.clear()
+                speed_mode = None
+            else:
+                if observation.mode is not speed_mode:
+                    speed_history.clear()
+                    speed_mode = observation.mode
+                speed_history.append(observation.vx)
+                observation = replace(observation, vx=float(median(speed_history)))
         else:
             observation = _oracle(scenario, result)
             confirmed = observation.mode
@@ -564,7 +594,7 @@ def evaluate_scenario(
             # A cube cannot commit a jump while airborne. Reconsider on its next grounded frame.
             if observation.mode is GameMode.SHIP or observation.grounded:
                 started = perf_counter()
-                decision = _plan(observation, held, dt, policy)
+                decision = _plan(observation, held, dt, policy, ship_input)
                 plan_ms = (perf_counter() - started) * 1000
                 stages["planning"] += plan_ms
                 stats.planning_time.add(plan_ms)
@@ -620,7 +650,7 @@ def evaluate_scenario(
                             _oracle(scenario, result)
                         )
                         first_false_safe["counterfactuals"] = _counterfactuals(
-                            scenario, result, sim, observation, held, policy, horizon,
+                            scenario, result, sim, observation, held, policy, horizon, ship_input,
                         )
                         stages["reference"] += (perf_counter() - started) * 1000
 
@@ -649,6 +679,8 @@ def evaluate_scenario(
             reported_bad_streak = reported_bad_streak + 1 if predicted is False else 0
             stats.counts["sustained_unsafe_forecasts"] += int(reported_bad_streak == 3)
 
+        if physical_mode is GameMode.SHIP:
+            ship_input = ship_input.advance(now_held, policy.ship_latency_ticks * dt, dt)
         held = now_held
         stats.counts["ticks"] += 1
         started = perf_counter()
@@ -676,6 +708,7 @@ def evaluate_scenario(
             for target in result.transitions:
                 metrics[target].counts["visits"] += 1
             held = result.state.input_held
+            ship_input = ShipInputState(held, held)
             last_switch = None
             reported_bad_streak = rapid_switch_streak = 0
         if result.status is not SimulationStatus.RUNNING:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 from dataclasses import replace
 from time import sleep
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from geometry_dash_ai.app.models import Readiness
@@ -194,6 +195,48 @@ class SupervisorTests(unittest.TestCase):
         ):
             supervisor.process(snapshot, clock[0])
         self.assertIs(supervisor.state.state, AppState.RUNNING)
+
+    def test_expired_ship_plan_never_dispatches_press(self) -> None:
+        pipeline = build_pipeline(AppConfig())
+        snapshot = pipeline.process(frame(scene(), 0, 1_000_000_000))
+        snapshot = replace(
+            snapshot, tracked_player=replace(snapshot.tracked_player, mode=PlayerMode.SHIP)
+        )
+        clock = [1_001_000_000]
+        supervisor = RuntimeSupervisor(setup_complete=True, planning_clock_ns=lambda: clock[0])
+        supervisor.begin_capture()
+        supervisor.capture_ready()
+        supervisor.enter_shadow()
+        backend = MockActionBackend()
+        supervisor.attach_control(backend)
+        supervisor.arm(clock[0], _ready())
+        supervisor.start(clock[0])
+
+        def expired_plan(_snapshot: object) -> object:
+            clock[0] += 110_000_000
+            return SimpleNamespace(hold=True, confidence=1.0, all_candidates_unsafe=False)
+
+        with (
+            patch.object(supervisor, "_ship_decision", side_effect=expired_plan),
+            self.assertRaisesRegex(RuntimeError, "deadline"),
+        ):
+            supervisor._plan_and_dispatch(snapshot, 1_001_000_000)
+        self.assertNotIn("press", backend.events)
+        self.assertFalse(backend.held)
+        supervisor.close()
+
+    def test_ship_speed_accounts_for_player_and_scene_motion(self) -> None:
+        pipeline = build_pipeline(AppConfig())
+        snapshot = pipeline.process(frame(scene(), 0, 1_000_000_000))
+        snapshot = replace(
+            snapshot,
+            tracked_player=replace(snapshot.tracked_player, mode=PlayerMode.SHIP, vx=45.0),
+            scroll=replace(snapshot.scroll, speed_px_s=-120.0),
+        )
+        supervisor = RuntimeSupervisor(setup_complete=True)
+        with patch("geometry_dash_ai.app.supervisor.plan_ship_action") as planner:
+            supervisor._ship_decision(snapshot)
+        self.assertEqual(planner.call_args.args[0].vx, 165.0)
 
     def test_retry_waits_for_two_visible_reset_frames(self) -> None:
         supervisor = self._shadow()

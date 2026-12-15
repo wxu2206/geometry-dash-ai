@@ -9,7 +9,13 @@ from geometry_dash_ai.evaluation.perception import (
     PerceptionEvaluator,
     to_planner_observation,
 )
-from geometry_dash_ai.evaluation.render import RenderProfile, render_observation
+from geometry_dash_ai.evaluation.reference import ReferenceSimulator
+from geometry_dash_ai.evaluation.render import (
+    RenderProfile,
+    profile_for_scenario,
+    render_observation,
+)
+from geometry_dash_ai.evaluation.scenarios import generate_scenario
 from geometry_dash_ai.simulation.models import (
     Block,
     FloorSegment,
@@ -151,6 +157,27 @@ def test_detector_recovers_surface_edges_without_duplicate_solids() -> None:
     assert snapshot.raw_geometry.floors == observation.truth.floors
     assert snapshot.raw_geometry.ceiling == observation.truth.ceiling
     assert snapshot.raw_geometry.solids == observation.truth.solids
+
+
+@pytest.mark.parametrize("seed", [71, 73])
+def test_unequal_touching_spikes_keep_individual_boxes(seed: int) -> None:
+    scenario = generate_scenario(seed, "development", "spike-cluster", 0)
+    result = ReferenceSimulator(scenario.level, scenario.config, scenario.initial_state).reset()
+    rendered = render_observation(
+        result,
+        scenario.level,
+        0,
+        10,
+        config=scenario.config,
+        profile=profile_for_scenario(scenario),
+    )
+    raw = build_pipeline(AppConfig()).process(rendered.frame).raw_geometry
+    assert len(raw.spikes) == 3
+    for detected, expected in zip(raw.spikes, rendered.truth.spikes, strict=True):
+        assert abs(detected.x - expected.x) <= 1
+        assert abs(detected.width - expected.width) <= 1
+        assert abs(detected.height - expected.height) <= 1
+        assert detected.bottom == expected.bottom
 
 
 @pytest.mark.parametrize("ceiling_attached", [True, False])

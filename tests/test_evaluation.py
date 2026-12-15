@@ -36,6 +36,7 @@ from geometry_dash_ai.evaluation.tuning import (
     parameter_grid,
     run_tuning,
 )
+from geometry_dash_ai.physics.ship import ShipInputState
 from geometry_dash_ai.planning.cube import CubePlannerConfig
 from geometry_dash_ai.simulation.models import (
     Block,
@@ -72,6 +73,56 @@ def test_matched_replay_counts_false_safe_and_false_unsafe_separately() -> None:
     assert _assess_forecast(
         blocked, _Decision(no_collision, (no_collision,), 8, 1, 1), 0, stats,
     ) == (None, None, None)
+
+
+def test_extended_ship_forecast_sustains_last_command() -> None:
+    from geometry_dash_ai.simulation.models import Action
+
+    candidate = _Candidate(None, (False, True), None)
+    assert candidate.action(0, 4) is Action.RELEASE
+    assert candidate.action(4, 4) is Action.HOLD
+    assert candidate.action(100, 4) is Action.HOLD
+
+
+def test_ship_latency_is_deterministic_across_paired_reference_replays() -> None:
+    scene = generate_scenario(71, ScenarioSplit.DEVELOPMENT, ScenarioCategory.TIGHT_CLEARANCE, 0)
+    config = EvaluationConfig(ship_latency_ticks=3)
+    first = evaluate_scenario(scene, EvaluationMode.ORACLE, config)
+    second = evaluate_scenario(scene, EvaluationMode.ORACLE, config)
+    assert first.status == second.status
+    assert first.diagnostics == second.diagnostics
+    assert first.modes[GameMode.SHIP].counts == second.modes[GameMode.SHIP].counts
+    assert first.modes[GameMode.SHIP].counts["plans"] > 0
+    with pytest.raises(ValueError):
+        EvaluationConfig(ship_latency_ticks=13)
+
+
+@pytest.mark.parametrize("delay", [0, 3, 6, 9, 12])
+def test_evaluation_input_history_matches_independent_reference(delay: int) -> None:
+    from geometry_dash_ai.simulation.models import Action
+
+    scene = generate_scenario(4, ScenarioSplit.DEVELOPMENT, ScenarioCategory.LONG_FLIGHT, 0)
+    reference = ReferenceSimulator(
+        scene.level, scene.config, scene.initial_state, ship_response_ticks=delay,
+    )
+    controls = ShipInputState(False, False)
+    commands = (True, False, True, False, False, True) * 4
+    for held in commands:
+        current = controls.advance(held, delay * scene.config.step_seconds, 0.0)
+        result = reference.step(Action.HOLD if held else Action.RELEASE)
+        assert result.state.input_held is current.effective_held
+        controls = current.advance(
+            held, delay * scene.config.step_seconds, scene.config.step_seconds,
+        )
+        if result.status is not SimulationStatus.RUNNING:
+            break
+
+
+def test_cluster_replay_retains_safe_jump_with_noisy_velocity() -> None:
+    scene = replay_scenario("v1.development.00000047.spike-cluster.00000.0.bc1094b1babe")
+    result = evaluate_scenario(scene, EvaluationMode.END_TO_END)
+    assert result.solved
+    assert result.false_safe == 0
 
 
 def test_paired_pipeline_uses_pixels_and_does_not_load_live_modules() -> None:
@@ -130,6 +181,8 @@ def test_ship_metrics_do_not_count_cube_landings() -> None:
     ["--group", "cube", "--category", "wide-corridor"], ["--replay", "../../etc/passwd"],
     ["--difficulty-min", "difficult", "--difficulty-max", "easy"], ["--max-failures", "101"],
     ["--tune", "--count", "31"], ["--tune", "--split", "holdout"],
+    ["--ship-latency-ticks", "13"], ["--ship-latency-ticks", "-1"],
+    ["--tune", "--ship-latency-ticks", "3"],
 ])
 def test_cli_rejects_malformed_or_unbounded_inputs(args, capsys) -> None:
     with pytest.raises(SystemExit) as exc:

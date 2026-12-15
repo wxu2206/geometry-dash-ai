@@ -68,11 +68,12 @@ class ClassicalGeometryDetector:
             & (rgb[:, :, 0].astype(np.int16) - rgb[:, :, 2].astype(np.int16) >= 80)
             & (rgb[:, :, 0] >= 150)
         )
-        spikes = tuple(
+        spike_boxes = (
             box
             for item in components(red, minimum_area)
-            for box in self._spike_boxes(item, floors)
+            for box in self._spike_boxes(red, item, floors)
         )
+        spikes = tuple(islice(spike_boxes, MAX_COMPONENTS))
         floors = tuple(self._scale_box(box, scale) for box in floors)
         solids = tuple(self._scale_box(box, scale) for box in solids)
         spikes = tuple(self._scale_box(box, scale) for box in spikes)
@@ -96,6 +97,7 @@ class ClassicalGeometryDetector:
             return ()
         row = int(candidates[-1] if lower_half else candidates[0])
         runs: list[ScreenBox] = []
+        clipped: list[ScreenBox] = []
         line = mask[row]
         run_start: int | None = None
         enabled: object
@@ -105,7 +107,24 @@ class ClassicalGeometryDetector:
             if not enabled and run_start is not None:
                 if x - run_start >= minimum_width:
                     runs.append(self._surface_box(mask, row, run_start, x, lower_half))
+                elif (
+                    lower_half
+                    and (run_start == 0 or x == width)
+                    and x - run_start >= max(3, ceil(minimum_width / 3))
+                ):
+                    clipped.append(self._surface_box(mask, row, run_start, x, lower_half))
                 run_start = None
+        # A clipped far bank can be narrower than the ordinary floor threshold.
+        # Only extend an already identified floor band at the viewport edges.
+        confirmed = tuple(runs)
+        runs.extend(
+            fragment
+            for fragment in clipped
+            if fragment.width >= 2 * fragment.height
+            and any(abs(fragment.y - floor.y) <= 1 for floor in confirmed)
+        )
+        if clipped:
+            runs.sort(key=lambda box: box.x)
         return tuple(runs)
 
     @staticmethod
@@ -202,36 +221,70 @@ class ClassicalGeometryDetector:
 
     def _spike_boxes(
         self,
+        mask: np.ndarray,
         component: Component,
         floors: tuple[ScreenBox, ...],
     ) -> tuple[ScreenBox, ...]:
-        """Return one to three floor-supported triangular hazard boxes.
-
-        Adjacent Geometry Dash spikes often join into one red component at their
-        bases. Treating that whole component as one overly-wide triangle loses a
-        real grouped hazard. A grouped split is accepted only for a plausible
-        two/three-spike aspect ratio, with the same floor support and fill checks
-        as a single spike; decorative wide triangles remain rejected otherwise.
-        """
+        """Recover distinct peaks when adjacent spikes touch at their bases."""
+        if component.width < 4 or component.height < 4:
+            return ()
+        x, y = component.x, component.y
+        region = mask[y : y + component.height, x : x + component.width]
+        # Exclude other components enclosed by the bounding rectangle. Every
+        # column of the connected component itself has at least one red pixel.
+        if int(np.count_nonzero(region)) == component.area:
+            # Existing visual fixtures also contain downward-facing spikes.
+            # Read the silhouette from the wider row in either orientation.
+            inverted = int(np.count_nonzero(region[0])) > int(np.count_nonzero(region[-1]))
+            ordered = region[::-1] if inverted else region
+            silhouette = component.height - np.argmax(ordered, axis=0)
+            upper = silhouette >= max(4, ceil(component.height / 3))
+            edges = np.flatnonzero(np.diff(np.concatenate(([False], upper, [False]))))
+            if len(edges) in (4, 6):
+                cores = [
+                    (int(start), int(end))
+                    for start, end in zip(edges[::2], edges[1::2], strict=True)
+                ]
+                if any(end - start < 2 for start, end in cores):
+                    return ()
+                return self._split_spikes(region, silhouette, cores, component, floors, inverted)
+            if len(edges) > 2 or int(np.count_nonzero(silhouette >= 0.75 * component.height)) > (
+                0.60 * component.width
+            ):
+                return ()
         if self._plausible_spike(component, floors):
             return (self._box_from_component(component),)
-        if component.height < 4:
-            return ()
-        aspect = component.width / component.height
-        count = round(aspect)
-        if count not in {2, 3} or abs(aspect - count) > 0.45:
-            return ()
-        fill = component.area / (component.width * component.height)
-        base_y = component.y + component.height
-        supported = any(
-            floor.x - component.width * 2 <= component.x <= floor.right + component.width * 2
-            and abs(base_y - floor.y) <= max(10.0, component.height * 0.5)
-            for floor in floors
-        )
-        if not supported or not 0.2 <= fill <= 0.82:
-            return ()
-        width = component.width / count
-        return tuple(
-            ScreenBox(component.x + index * width, component.y, width, component.height)
-            for index in range(count)
-        )
+        return ()
+
+    def _split_spikes(
+        self,
+        region: np.ndarray,
+        silhouette: np.ndarray,
+        cores: list[tuple[int, int]],
+        component: Component,
+        floors: tuple[ScreenBox, ...],
+        inverted: bool,
+    ) -> tuple[ScreenBox, ...]:
+        valleys: list[int] = []
+        for (left, left_end), (right, right_end) in zip(cores, cores[1:], strict=False):
+            valley_height = int(silhouette[left_end:right].min())
+            smaller_peak = min(silhouette[left:left_end].max(), silhouette[right:right_end].max())
+            if 2 * valley_height > smaller_peak:
+                return ()
+            valleys.append((left_end + right + 1) // 2)
+        boundaries = [0, *valleys, component.width]
+        bottom = component.y + component.height
+        boxes: list[ScreenBox] = []
+        for start, end in zip(boundaries, boundaries[1:], strict=False):
+            profile = silhouette[start:end]
+            peak = int(profile.max())
+            width = end - start
+            fill = int(np.count_nonzero(region[:, start:end]))
+            y = component.y if inverted else bottom - peak
+            segment = Component(component.x + start, y, width, peak, fill)
+            if (
+                self._plausible_spike(segment, floors)
+                and int(np.count_nonzero(profile >= 0.75 * peak)) <= 0.60 * width
+            ):
+                boxes.append(self._box_from_component(segment))
+        return tuple(boxes)

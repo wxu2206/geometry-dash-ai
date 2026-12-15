@@ -67,7 +67,11 @@ peak RSS in KiB, which is a process-wide high-water mark.
 
 ## Physics checks and parameter tuning
 
-The reference calculates constant-acceleration motion analytically, including ship velocity saturation, and checks a swept rectangle against support surfaces, solid geometry, and spike triangles. The tests compare model predictions at multiple timesteps and cover contact, grazing, tunneling, support, and transitions. The reference can model a configurable ship response delay. Ordinary campaigns use immediate synthetic response. The production ship simulator validates its response-latency field and models immediate response. The configured ship candidate segment count and duration determine the scored planning horizon.
+The reference calculates constant-acceleration motion analytically, including ship velocity saturation, and checks a swept rectangle against support surfaces, solid geometry, and spike triangles. The tests compare model predictions at multiple timesteps and cover contact, grazing, tunneling, support, and transitions. The reference can model a configurable ship response delay. Ordinary campaigns use immediate synthetic response. The ship predictor supports a bounded response delay and pending input history for offline callers, with a default delay of zero. The live supervisor does not yet provide timestamped delayed-input history. The candidate segment count and duration determine the nominal planning horizon, extended within the configured bound when response latency is supplied.
+
+The end-to-end evaluator applies a seven-observation median to the estimated forward speed and resets that history after a missing observation or observed mode change. It uses the same image observations and does not use the simulator's speed. This filter belongs to the offline evaluation adapter and has not been connected to live planning.
+
+Use `--ship-latency-ticks 3` to evaluate a three-frame synthetic ship input delay. The reference and planner keep separate delayed command histories across decisions, including when a pulse is reversed before it takes effect. The option accepts 0–12 ticks and applies equally to the oracle and end-to-end paths. Reports include the selected delay with the evaluation configuration.
 
 ```bash
 geometry-dash-ai evaluate --tune --group cube --seed 41 --count 6 --mode both --format json

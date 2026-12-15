@@ -41,11 +41,18 @@ class GeometryFuser:
         current: tuple[ScreenBox, ...], prior: tuple[ScreenBox, ...]
     ) -> tuple[ScreenBox, ...]:
         result: list[ScreenBox] = []
+        unmatched = set(range(len(prior)))
         for candidate in current[:256]:
-            match = next((item for item in prior if _iou(candidate, item) >= 0.5), None)
-            if match is None:
+            choices = (
+                (_iou(candidate, prior[index]), index)
+                for index in unmatched
+            )
+            score, index = max(choices, default=(0.0, -1))
+            if score < 0.5:
                 result.append(candidate)
                 continue
+            unmatched.remove(index)
+            match = prior[index]
             result.append(
                 ScreenBox(
                     0.75 * candidate.x + 0.25 * match.x,

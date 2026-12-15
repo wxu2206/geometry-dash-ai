@@ -109,6 +109,15 @@ class TrackingTests(unittest.TestCase):
             fuser.update(observation)
         self.assertEqual(fuser.cached_observations, 2)
 
+    def test_geometry_fuser_never_reuses_an_old_object(self) -> None:
+        fuser = GeometryFuser()
+        fuser.update(GeometryDetection(spikes=(ScreenBox(10, 100, 20, 20),), confidence=0.7))
+        result = fuser.update(GeometryDetection(
+            spikes=(ScreenBox(9, 100, 20, 20), ScreenBox(11, 100, 20, 20)),
+            confidence=0.7,
+        ))
+        self.assertEqual(result.spikes[1], ScreenBox(11, 100, 20, 20))
+
     def test_scroll_uses_geometry_not_player(self) -> None:
         estimator = ScrollEstimator()
         first = GeometryDetection(solids=(ScreenBox(100, 80, 20, 20),), confidence=1.0)

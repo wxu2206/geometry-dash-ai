@@ -274,11 +274,12 @@ def simulate_cube_trajectory(
 
     for step_index in range(step_count):
         jump_now = jump_delay_steps is not None and step_index == jump_delay_steps
-        state, contact, landing, applied = _advance_one_step(state, geometry, physics, jump_now)
+        state, contact, step_landings, applied = _advance_one_step(
+            state, geometry, physics, jump_now
+        )
         jump_applied = jump_applied or applied
         samples.append(state)
-        if landing is not None:
-            landings.append(landing)
+        landings.extend(step_landings)
         clearance = _state_clearance(state, geometry, physics.clearance_relevance_distance)
         minimum_clearance = min(minimum_clearance, clearance)
         if contact is not None:
@@ -339,79 +340,80 @@ def _advance_one_step(
     geometry: LocalGeometry,
     physics: CubePhysicsParameters,
     jump_now: bool,
-) -> tuple[CubeState, CollisionEvent | None, LandingEvent | None, bool]:
-    vy = physics.jump_velocity if jump_now and state.grounded else state.vy
+) -> tuple[CubeState, CollisionEvent | None, tuple[LandingEvent, ...], bool]:
     jump_applied = jump_now and state.grounded
-    next_vy = vy + physics.gravity * physics.time_step
-    proposed = CubeState(
-        x=state.x + physics.horizontal_speed * physics.time_step,
-        y=state.y + next_vy * physics.time_step,
-        vx=physics.horizontal_speed,
-        vy=next_vy,
-        width=state.width,
-        height=state.height,
-        grounded=False,
-        alive=True,
-        simulation_time=state.simulation_time + physics.time_step,
-    )
-    if state.grounded and not jump_applied:
-        support_y = _support_height(state, proposed, geometry)
-        if support_y is not None:
-            proposed = replace(proposed, y=support_y, vy=0.0, grounded=True)
+    if jump_applied:
+        state = replace(state, vy=physics.jump_velocity, grounded=False)
+    tick_start = state.simulation_time
+    tick_end = tick_start + physics.time_step
+    forward_speed = physics.horizontal_speed
+    end_x = state.x + forward_speed * physics.time_step
+    elapsed = 0.0
+    landings: list[LandingEvent] = []
 
-    contacts = _collect_contacts(state, proposed, geometry)
-    if not contacts:
-        return proposed, None, None, jump_applied
-    contact = min(contacts, key=lambda item: (item.fraction, not item.fatal, item.obstacle_id))
-    contact_time = state.simulation_time + physics.time_step * contact.fraction
-    contact_x = state.x + (proposed.x - state.x) * contact.fraction
-    contact_y = state.y + (proposed.y - state.y) * contact.fraction
+    # Motion is strictly rightward. A surface can be landed on and left at
+    # most once, so the amount of contact work in one tick is bounded.
+    for _ in range(2 * (len(geometry.floors) + len(geometry.solids)) + 2):
+        remaining = physics.time_step - elapsed
+        if remaining <= _EPSILON:
+            return replace(state, simulation_time=tick_end), None, tuple(landings), jump_applied
+        edge = _support_edge(state, end_x, geometry) if state.grounded else state.x
+        supported = edge > state.x
+        leaves_support = supported and edge <= end_x
+        duration = min(remaining, (edge - state.x) / forward_speed) if leaves_support else remaining
+        x = edge if leaves_support else end_x
+        if supported:
+            y, vy = state.y, 0.0
+        else:
+            if state.grounded:
+                state = replace(state, grounded=False)
+            vy = state.vy + physics.gravity * duration
+            # Keep the established whole-tick free-flight integrator. The
+            # remainder after a support event follows constant acceleration.
+            velocity = vy if elapsed == 0.0 else (state.vy + vy) / 2.0
+            y = state.y + velocity * duration
+        proposed = CubeState(
+            x, y, forward_speed, vy, state.width, state.height, supported,
+            simulation_time=tick_end if duration == remaining else tick_start + elapsed + duration,
+        )
+        contacts = _collect_contacts(state, proposed, geometry)
+        if not contacts:
+            elapsed += duration
+            state = replace(proposed, grounded=False) if leaves_support else proposed
+            if duration == remaining:
+                return state, None, tuple(landings), jump_applied
+            continue
 
-    if contact.fatal:
-        assert contact.collision_type is not None
-        dead_state = CubeState(
-            x=contact_x,
-            y=contact_y,
-            vx=physics.horizontal_speed,
-            vy=next_vy,
-            width=state.width,
-            height=state.height,
-            grounded=False,
-            alive=False,
+        contact = min(contacts, key=lambda item: (item.fraction, not item.fatal, item.obstacle_id))
+        elapsed += duration * contact.fraction
+        contact_time = tick_start + elapsed
+        contact_x = state.x + (proposed.x - state.x) * contact.fraction
+        contact_y = state.y + (proposed.y - state.y) * contact.fraction
+        if contact.collision_type is not None:
+            dead_state = replace(
+                proposed, x=contact_x, y=contact_y, grounded=False, alive=False,
+                simulation_time=contact_time,
+            )
+            collision = CollisionEvent(
+                contact.collision_type, contact_time, contact_x, contact_y, contact.obstacle_id,
+            )
+            return dead_state, collision, tuple(landings), jump_applied
+
+        assert contact.surface_y is not None
+        assert contact.surface_start_x is not None
+        assert contact.surface_end_x is not None
+        state = replace(
+            proposed, x=contact_x, y=contact.surface_y, vy=0.0, grounded=True,
             simulation_time=contact_time,
         )
-        collision = CollisionEvent(
-            contact.collision_type,
-            contact_time,
-            contact_x,
-            contact_y,
-            contact.obstacle_id,
-        )
-        return dead_state, collision, None, jump_applied
-
-    assert contact.surface_y is not None
-    assert contact.surface_start_x is not None
-    assert contact.surface_end_x is not None
-    landed_state = replace(proposed, y=contact.surface_y, vy=0.0, grounded=True)
-    landing = None
-    if not state.grounded or state.y > contact.surface_y + _EPSILON:
         center_x = contact_x + state.width / 2.0
-        margin = _landing_margin(
-            center_x,
-            state.width,
-            contact.surface_start_x,
+        landings.append(LandingEvent(
+            contact_time, center_x, contact.surface_y, contact.surface_start_x,
             contact.surface_end_x,
-        )
-        landing = LandingEvent(
-            time=contact_time,
-            x=center_x,
-            y=contact.surface_y,
-            surface_start_x=contact.surface_start_x,
-            surface_end_x=contact.surface_end_x,
-            margin=margin,
-            obstacle_id=contact.obstacle_id,
-        )
-    return landed_state, None, landing, jump_applied
+            _landing_margin(center_x, state.width, contact.surface_start_x, contact.surface_end_x),
+            contact.obstacle_id,
+        ))
+    raise RuntimeError("cube contact sweep exhausted its surface events")
 
 
 def _collect_contacts(
@@ -422,9 +424,9 @@ def _collect_contacts(
     contacts: list[_Contact] = []
     end_top = end.y + end.height
     for floor in geometry.floors:
-        landing = _floor_landing_contact(start, end, floor)
-        if landing is not None:
-            contacts.append(landing)
+        contact = _floor_contact(start, end, floor)
+        if contact is not None:
+            contacts.append(contact)
     for solid in geometry.solids:
         contacts.extend(_solid_contacts(start, end, solid))
     if geometry.spikes:
@@ -450,20 +452,27 @@ def _collect_contacts(
     return contacts
 
 
-def _floor_landing_contact(
+def _floor_contact(
     start: CubeState,
     end: CubeState,
     floor: FloorSegment,
 ) -> _Contact | None:
+    # A cube approaching the far bank from below hits its leading face even
+    # when the gap death plane is deeper than the matched forecast interval.
+    leading_x = floor.start_x - start.width
+    if start.x <= leading_x <= end.x and end.x > start.x:
+        entry = (leading_x - start.x) / (end.x - start.x)
+        y = start.y + (end.y - start.y) * entry
+        if y < floor.height - _EPSILON:
+            return _Contact(entry, CollisionType.SOLID_SIDE, floor.obstacle_id)
     if start.grounded and end.grounded and abs(start.y - floor.height) <= _EPSILON:
         return None
     fraction = _downward_crossing_fraction(start.y, end.y, floor.height)
     if fraction is None:
         return None
     x = start.x + (end.x - start.x) * fraction
-    final_supported = end.x < floor.end_x and end.x + end.width > floor.start_x
     crosses_surface = x < floor.end_x and x + start.width > floor.start_x
-    if not crosses_surface or not final_supported:
+    if not crosses_surface:
         return None
     return _Contact(
         fraction,
@@ -487,8 +496,7 @@ def _solid_contacts(start: CubeState, end: CubeState, solid: SolidRect) -> list[
     if landing_fraction is not None:
         x = start.x + (end.x - start.x) * landing_fraction
         crosses_top = x < bounds.right and x + start.width > bounds.x
-        finishes_supported = end.x < bounds.right and end.x + end.width > bounds.x
-        if crosses_top and finishes_supported:
+        if crosses_top:
             contacts.append(
                 _Contact(
                     landing_fraction,
@@ -528,26 +536,32 @@ def _solid_contacts(start: CubeState, end: CubeState, solid: SolidRect) -> list[
     return contacts
 
 
-def _support_height(
-    start: CubeState,
-    end: CubeState,
+def _support_edge(
+    state: CubeState,
+    end_x: float,
     geometry: LocalGeometry,
-) -> float | None:
-    surfaces = [
-        floor.height
-        for floor in geometry.floors
-        if abs(start.y - floor.height) <= _EPSILON
-        and end.x < floor.end_x
-        and end.x + end.width > floor.start_x
-    ]
-    surfaces.extend(
-        solid.bounds.top
-        for solid in geometry.solids
-        if abs(start.y - solid.bounds.top) <= _EPSILON
-        and end.x < solid.bounds.right
-        and end.x + end.width > solid.bounds.x
-    )
-    return max(surfaces) if surfaces else None
+) -> float:
+    intervals: list[tuple[float, float]] = []
+    for floor in geometry.floors:
+        if abs(state.y - floor.height) <= _EPSILON:
+            left, right = floor.start_x - state.width, floor.end_x
+            if left < state.x and right > end_x:
+                return right
+            intervals.append((left, right))
+    for solid in geometry.solids:
+        if abs(state.y - solid.bounds.top) <= _EPSILON:
+            left, right = solid.bounds.x - state.width, solid.bounds.right
+            if left < state.x and right > end_x:
+                return right
+            intervals.append((left, right))
+    edge = state.x
+    for left, right in sorted(intervals):
+        if left >= edge:
+            break
+        edge = max(edge, right)
+        if edge > end_x:
+            break
+    return edge
 
 
 def _downward_crossing_fraction(start_y: float, end_y: float, surface_y: float) -> float | None:
