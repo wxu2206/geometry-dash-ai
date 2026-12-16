@@ -77,9 +77,12 @@ Live mode is experimental and must be tested with attention available:
 6. Click Start AI while Geometry Dash is the intended target.
 
 The backend requests keyboard only and can emit only Space. Cube mode issues
-bounded taps for current-frame jump decisions. Ship mode executes only the first
+bounded taps from a visually supported position. Ship mode executes only the first
 held/released portion of a bounded short-horizon plan, then observes and replans.
-Mode changes release the current action before changing controllers.
+When the current detection and smoothed mode disagree, the controller releases
+the current action and waits for them to agree before dispatching another action.
+The dashboard cannot verify which window has keyboard focus. Keep Geometry Dash
+focused during live control and use Emergency Stop before switching applications.
 
 Capture freshness, player/mode/geometry/tracking/physics/planner readiness and
 permission health are checked before action dispatch. Borderline or unknown state
@@ -107,10 +110,10 @@ source .venv/bin/activate
 geometry-dash-ai stop
 ```
 
-The local command writes an owner-only runtime flag. The app releases Space,
-disarms, closes the RemoteDesktop and ScreenCast sessions, stops capture, and
-joins its worker. Window close follows the same cleanup. Only one app can own
-live control; Observe-only instances do not acquire that lock.
+The local command writes an owner-only runtime flag. The instance that owns live
+control checks it independently of capture. Emergency Stop and application shutdown
+release Space and close RemoteDesktop before waiting for capture and dashboard cleanup.
+Only one app can own live control. Observe-only instances leave the request for that owner.
 
 ## Data and reset
 

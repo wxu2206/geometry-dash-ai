@@ -6,6 +6,7 @@ from dataclasses import replace
 
 from geometry_dash_ai.physics.cube import CubePhysicsParameters, CubeState
 from geometry_dash_ai.planning.cube import CubePlannerConfig, PlanDecision, plan_cube_action
+from geometry_dash_ai.vision.coordinates import nearby_cube_support
 from geometry_dash_ai.vision.models import PlayerMode
 from geometry_dash_ai.vision.pipeline import PerceptionSnapshot
 
@@ -24,11 +25,7 @@ def preview_cube_plan(
         or player.mode is not PlayerMode.CUBE
     ):
         return None
-    floor_under_player = any(
-        floor.start_x <= 0.0 <= floor.end_x for floor in snapshot.local_geometry.floors
-    )
-    if not floor_under_player:
-        return None
+    support = nearby_cube_support(snapshot.local_geometry, player.bounds.width, -player.vy)
     physics = replace(
         physics_parameters or CubePhysicsParameters(),
         collision_width=player.bounds.width,
@@ -36,12 +33,12 @@ def preview_cube_plan(
     )
     state = CubeState(
         0.0,
-        0.0,
+        0.0 if support is None else support,
         player.vx,
-        -player.vy,
+        -player.vy if support is None else 0.0,
         player.bounds.width,
         player.bounds.height,
-        True,
+        support is not None,
     )
     return plan_cube_action(
         state,

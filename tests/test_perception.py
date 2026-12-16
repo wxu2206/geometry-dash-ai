@@ -112,6 +112,24 @@ class PerceptionTests(unittest.TestCase):
         assert snapshot.local_geometry is not None
         self.assertLessEqual(snapshot.local_geometry.item_count, 4)
 
+    def test_cube_preview_uses_measured_support_and_preserves_airborne_state(self) -> None:
+        for x, y, grounded in ((52, 70, False), (225, 68, True)):
+            with self.subTest(grounded=grounded):
+                pipeline = PerceptionPipeline(
+                    self.player_detector, self.geometry_detector,
+                    PlayerTracker(), GeometryFuser(), ScrollEstimator(),
+                )
+                snapshot = pipeline.process(frame(scene(player_x=x, player_y=y)))
+                decision = preview_cube_plan(snapshot)
+                self.assertIsNotNone(decision)
+                assert decision is not None
+                jump_now = next(
+                    candidate for candidate in decision.evaluated_candidates
+                    if candidate.candidate.jump_delay_frames == 0
+                )
+                self.assertEqual(jump_now.trajectory.samples[0].grounded, grounded)
+                self.assertEqual(jump_now.trajectory.jump_applied, grounded)
+
     def test_local_geometry_direct_conversion_requires_tracking(self) -> None:
         tracker = PlayerTracker()
         current = frame(scene())

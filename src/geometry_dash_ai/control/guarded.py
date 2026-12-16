@@ -77,6 +77,9 @@ class GuardedActionController:
         self._require_time(now_ns)
         if self._armed_at_ns is None:
             raise ControlSafetyError("live control must be armed before it can start")
+        if not self.permission_healthy:
+            self.fail_closed()
+            raise ControlSafetyError("keyboard permission was lost; input released")
         if (
             not self._has_started
             and now_ns - self._armed_at_ns
@@ -84,6 +87,7 @@ class GuardedActionController:
         ):
             self.disarm()
             raise ControlSafetyError("live-control arming expired; arm again")
+        self._check_session_limit(now_ns)
         self._running_at_ns = now_ns
         if self._session_started_ns is None:
             self._session_started_ns = now_ns
@@ -91,7 +95,7 @@ class GuardedActionController:
         self._heartbeat_ns = now_ns
 
     def heartbeat(self, now_ns: int) -> None:
-        self._require_time(now_ns)
+        self.tick(now_ns)
         if self.running:
             self._heartbeat_ns = now_ns
 
@@ -128,23 +132,27 @@ class GuardedActionController:
         self._require_time(now_ns)
         if self._closed:
             return
+        if self.running and not self.permission_healthy:
+            self.fail_closed()
+            raise ControlSafetyError("keyboard permission was lost; input released")
         if self.held and self._pressed_at_ns is not None:
             maximum = int(self._limits.maximum_hold_ms * 1_000_000.0)
             if self._release_due_ns is not None and now_ns >= self._release_due_ns:
-                self._release()
+                try:
+                    self._release()
+                except Exception:
+                    self.fail_closed()
+                    raise
             elif now_ns - self._pressed_at_ns >= maximum:
                 self.fail_closed()
                 raise ControlSafetyError("maximum action hold exceeded; input released")
         if self.running:
             assert self._session_started_ns is not None and self._heartbeat_ns is not None
+            self._check_session_limit(now_ns)
             heartbeat_limit = int(self._limits.heartbeat_timeout_ms * 1_000_000.0)
-            session_limit = self._seconds_ns(self._limits.maximum_session_seconds)
             if now_ns - self._heartbeat_ns > heartbeat_limit:
                 self.fail_closed()
                 raise ControlSafetyError("controller heartbeat expired; input released")
-            if now_ns - self._session_started_ns > session_limit:
-                self.fail_closed()
-                raise ControlSafetyError("maximum live-control session expired; input released")
 
     def pause(self) -> None:
         try:
@@ -172,12 +180,15 @@ class GuardedActionController:
         try:
             self.disarm()
         except Exception:
-            # A failed release means the permission session itself is the final
-            # safety boundary. Closing it asks the compositor to release devices.
-            try:
-                self._backend.close()
-            finally:
-                self._closed = True
+            pass
+        else:
+            if self._closed or self.permission_healthy:
+                return
+        # A press may have reached the compositor before the reply failed.
+        try:
+            self._backend.close()
+        finally:
+            self._closed = True
 
     def close(self) -> None:
         if self._closed:
@@ -198,9 +209,13 @@ class GuardedActionController:
         if now_ns > deadline_ns:
             self.fail_closed()
             raise ControlSafetyError("planner decision is stale; input released")
-        if not self._backend.permission_granted or not self._backend.healthy:
+        self.tick(now_ns)
+
+    def _check_session_limit(self, now_ns: int) -> None:
+        limit = self._seconds_ns(self._limits.maximum_session_seconds)
+        if self._session_started_ns is not None and now_ns - self._session_started_ns > limit:
             self.fail_closed()
-            raise ControlSafetyError("keyboard permission was lost; input released")
+            raise ControlSafetyError("maximum live-control session expired; input released")
 
     def _rate_limit(self, now_ns: int) -> None:
         cutoff = now_ns - 1_000_000_000

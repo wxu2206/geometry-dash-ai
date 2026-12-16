@@ -84,3 +84,19 @@ def local_geometry_from_screen(
         uncertainty=min(1.0, 1.0 - min(tracked.confidence, geometry.confidence)),
     )
     return combined.nearest(0.0, maximum_items)
+
+
+def nearby_cube_support(geometry: LocalGeometry, width: float, vy: float) -> float | None:
+    """Find a visible surface close enough to support a player-relative cube."""
+    if abs(vy) > 65.0:
+        return None
+    surfaces = [
+        floor.height for floor in geometry.floors if floor.start_x < width and floor.end_x > 0
+    ]
+    surfaces.extend(
+        solid.bounds.top
+        for solid in geometry.solids
+        if solid.bounds.x < width and solid.bounds.right > 0
+    )
+    near = (height for height in surfaces if abs(height) <= 4.0)
+    return min(near, key=lambda height: (abs(height), -height), default=None)

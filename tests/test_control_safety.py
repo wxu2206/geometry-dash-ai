@@ -98,18 +98,32 @@ class ControlSafetyTests(unittest.TestCase):
             self.controller.start(4_000_000_001)
         self.controller.arm(5_000_000_000)
         self.controller.start(5_000_000_001)
-        self.controller.heartbeat(35_000_000_002)
         with self.assertRaisesRegex(ControlSafetyError, "session expired"):
-            self.controller.tick(35_000_000_002)
+            self.controller.heartbeat(35_000_000_002)
 
     def test_pause_resume_does_not_reset_session_limit_or_reapply_arm_timeout(self) -> None:
         self.controller.arm(1_000_000_000)
         self.controller.start(1_000_000_001)
         self.controller.pause()
         self.controller.start(20_000_000_000)
-        self.controller.heartbeat(31_000_000_002)
+        self.controller.pause()
         with self.assertRaisesRegex(ControlSafetyError, "session expired"):
-            self.controller.tick(31_000_000_002)
+            self.controller.start(31_000_000_002)
+
+    def test_stalled_heartbeat_cannot_be_refreshed_or_dispatch_input(self) -> None:
+        for refresh in (True, False):
+            with self.subTest(refresh=refresh):
+                backend = MockActionBackend()
+                controller = GuardedActionController(backend, self.limits)
+                controller.arm(1_000_000_000)
+                controller.start(1_000_000_001)
+                with self.assertRaisesRegex(ControlSafetyError, "heartbeat expired"):
+                    if refresh:
+                        controller.heartbeat(1_060_000_000)
+                    else:
+                        controller.tap(1_060_000_000, 1_100_000_000)
+                self.assertEqual(backend.events, [])
+                self.assertFalse(controller.armed)
 
     def test_release_transport_failure_closes_permission_session(self) -> None:
         class ReleaseFailureBackend(MockActionBackend):
@@ -148,6 +162,30 @@ class ControlSafetyTests(unittest.TestCase):
         self.assertFalse(backend.held)
         self.assertFalse(controller.armed)
         self.assertFalse(controller.running)
+
+    def test_lost_press_reply_closes_session_even_when_release_reports_no_held_key(self) -> None:
+        class UncertainPressBackend(MockActionBackend):
+            def press_action(self) -> None:
+                super().press_action()
+                self.revoke()
+                raise RuntimeError("reply missing")
+
+            def release_action(self) -> None:
+                pass
+
+            def close(self) -> None:
+                self.held = False
+                self.closed = True
+
+        backend = UncertainPressBackend()
+        controller = GuardedActionController(backend, self.limits)
+        controller.arm(1_000_000_000)
+        controller.start(1_000_000_001)
+        with self.assertRaisesRegex(RuntimeError, "reply missing"):
+            controller.tap(1_000_000_002, 1_100_000_000)
+        self.assertFalse(backend.held)
+        self.assertTrue(backend.closed)
+        self.assertFalse(controller.armed)
 
 
 if __name__ == "__main__":

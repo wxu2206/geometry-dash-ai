@@ -10,6 +10,7 @@ from geometry_dash_ai.evaluation.render import FrameTruth, GapTruth
 from geometry_dash_ai.physics.geometry import AABB, FloorSegment, LocalGeometry, SolidRect, Spike
 from geometry_dash_ai.simulation.models import GameMode
 from geometry_dash_ai.simulation.projection import SCALE
+from geometry_dash_ai.vision.coordinates import nearby_cube_support
 from geometry_dash_ai.vision.models import GeometryDetection, PlayerMode, ScreenBox
 from geometry_dash_ai.vision.pipeline import PerceptionSnapshot
 
@@ -61,7 +62,9 @@ def to_planner_observation(
     mode = GameMode(player.mode.value)
     width, height = player.bounds.width / scale, player.bounds.height / scale
     vy = -player.vy / scale
-    surface = _nearby_support(geometry, player.bounds.width, vy) if mode is GameMode.CUBE else None
+    surface = (
+        nearby_cube_support(geometry, player.bounds.width, vy) if mode is GameMode.CUBE else None
+    )
     shift = 0.0 if surface is None else -surface
     if surface is not None:
         vy = 0.0
@@ -80,21 +83,6 @@ def to_planner_observation(
         surface is not None,
         player.confidence,
     )
-
-
-def _nearby_support(geometry: LocalGeometry, width: float, vertical_speed: float) -> float | None:
-    if abs(vertical_speed) > 65.0:
-        return None
-    surfaces = [
-        floor.height for floor in geometry.floors if floor.start_x < width and floor.end_x > 0
-    ]
-    surfaces.extend(
-        solid.bounds.top
-        for solid in geometry.solids
-        if solid.bounds.x < width and solid.bounds.right > 0
-    )
-    near = (height for height in surfaces if abs(height) <= _SURFACE_TOLERANCE)
-    return min(near, key=lambda height: (abs(height), -height), default=None)
 
 
 def _scale_geometry(geometry: LocalGeometry, scale: float, shift: float) -> LocalGeometry:

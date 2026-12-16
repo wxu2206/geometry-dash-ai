@@ -51,6 +51,7 @@ from geometry_dash_ai.vision.run_state import detect_completion_visual_cue
 LOOPBACK_HOST = "127.0.0.1"
 MAX_REQUEST_BYTES = 4_096
 MAX_PREVIEW_BYTES = 4 * 1024 * 1024
+_CONTROL_POLL_SECONDS = 0.01
 
 
 class AlphaUiUnavailable(RuntimeError):
@@ -117,6 +118,8 @@ class AlphaLocalWebApplication:
             ) from exc
         self._stop = threading.Event()
         self._worker: threading.Thread | None = None
+        self._control_watchdog: threading.Thread | None = None
+        self._control_request_pending = False
         self._source: FrameSource | None = None
         self._latest: deque[tuple[PerceptionSnapshot, np.ndarray[Any, Any]]] = deque(maxlen=1)
         self._latest_lock = threading.Lock()
@@ -161,18 +164,23 @@ class AlphaLocalWebApplication:
             self.close()
 
     def close(self) -> None:
+        self._stop.set()
+        # Release control before joining HTTP workers or tearing down capture.
+        with self._supervisor_lock:
+            try:
+                self._supervisor.close()
+            finally:
+                self._runtime_files.release_control()
         server = self._server
         self._server = None
         if server is not None:
             if self._serving:
                 server.shutdown()
             server.server_close()
-        self._stop.set()
         if self._source is not None:
             self._source.close()
-        with self._supervisor_lock:
-            self._supervisor.close()
-        self._runtime_files.release_control()
+        if self._control_watchdog is not None:
+            self._control_watchdog.join(timeout=1.0)
         if self._worker is not None:
             self._worker.join(timeout=3.5)
 
@@ -247,12 +255,14 @@ class AlphaLocalWebApplication:
                 self._arm()
             elif action == "start":
                 with self._supervisor_lock:
+                    self._poll_control_safety()
                     self._supervisor.start(monotonic_ns())
             elif action == "pause":
                 with self._supervisor_lock:
                     self._supervisor.pause()
             elif action == "resume":
                 with self._supervisor_lock:
+                    self._poll_control_safety()
                     self._supervisor.resume(monotonic_ns())
             elif action == "emergency_stop":
                 self._emergency_stop()
@@ -336,10 +346,15 @@ class AlphaLocalWebApplication:
             recording=replace(self._config.recording, enabled=_payload_bool(payload, "recording")),
             calibration=replace(self._config.calibration, enabled=_payload_bool(payload, "calibration")),
         )
-        save_local_config(self._project_root, candidate)
-        self._config = candidate
-        self._calibration_enabled = candidate.calibration.enabled
         with self._supervisor_lock:
+            if not buttons_for(self._supervisor.state.state, control_permission=False).setup:
+                raise RuntimeError("setup is unavailable in the current application state")
+            save_local_config(self._project_root, candidate)
+            self._config = candidate
+            self._calibration_enabled = candidate.calibration.enabled
+            self._supervisor.limits = replace(
+                self._supervisor.limits, maximum_attempts=candidate.control.maximum_attempts,
+            )
             if self._supervisor.state.state is AppState.SETUP_REQUIRED:
                 self._supervisor.setup_completed()
 
@@ -359,13 +374,13 @@ class AlphaLocalWebApplication:
             target.unlink(missing_ok=True)
 
     def _start_observe(self) -> None:
-        if self._worker is not None and self._worker.is_alive():
-            return
-        self._stop.clear()
         with self._supervisor_lock:
+            if self._worker is not None and self._worker.is_alive():
+                return
             self._supervisor.begin_capture()
-        self._worker = threading.Thread(target=self._capture_worker, name="gdai-capture")
-        self._worker.start()
+            self._stop.clear()
+            self._worker = threading.Thread(target=self._capture_worker, name="gdai-capture")
+            self._worker.start()
 
     def _capture_worker(self) -> None:
         source: FrameSource | None = None
@@ -376,18 +391,17 @@ class AlphaLocalWebApplication:
             first = True
             interval = 1.0 / self._config.capture.target_fps
             while not self._stop.is_set():
-                if self._runtime_files.consume_stop():
-                    self._emergency_stop()
-                    return
                 started = monotonic()
                 frame = source.capture_once()
                 snapshot = pipeline.process(frame)
                 fitted = self._calibration.update(snapshot) if self._calibration_enabled else None
-                if first:
-                    with self._supervisor_lock:
-                        self._supervisor.capture_ready()
-                    first = False
                 with self._supervisor_lock:
+                    self._poll_control_safety()
+                    if self._stop.is_set():
+                        return
+                    if first:
+                        self._supervisor.capture_ready()
+                        first = False
                     self._last_snapshot = snapshot
                     if fitted is not None:
                         self._supervisor.set_cube_calibration(fitted)
@@ -431,7 +445,15 @@ class AlphaLocalWebApplication:
             raise RuntimeError("enable the live-control workflow in Setup first")
         if not _payload_bool(payload, "acknowledge_live_control"):
             raise RuntimeError("acknowledge bounded Space-key control before requesting permission")
-        self._runtime_files.acquire_control()
+        with self._supervisor_lock:
+            if self._control_request_pending:
+                raise RuntimeError("a keyboard permission request is already in progress")
+            controller = self._supervisor.controller
+            if self._stop.is_set() or (controller is not None and controller.permission_healthy):
+                raise RuntimeError("keyboard permission cannot be requested in the current state")
+            self._runtime_files.acquire_control()
+            self._control_request_pending = True
+        backend: KdeRemoteDesktopActionBackend | None = None
         try:
             backend = KdeRemoteDesktopActionBackend()
             control = self._config.control
@@ -444,9 +466,42 @@ class AlphaLocalWebApplication:
                         control.maximum_session_seconds, control.arming_timeout_seconds,
                     ),
                 )
+                if self._control_watchdog is None:
+                    self._control_watchdog = threading.Thread(
+                        target=self._watch_control, name="gdai-control-watchdog", daemon=True,
+                    )
+                    self._control_watchdog.start()
+                self._poll_control_safety()
         except Exception:
-            self._runtime_files.release_control()
+            try:
+                if backend is not None:
+                    backend.close()
+            finally:
+                with self._supervisor_lock:
+                    self._runtime_files.release_control()
             raise
+        finally:
+            with self._supervisor_lock:
+                self._control_request_pending = False
+
+    def _watch_control(self) -> None:
+        while not self._stop.wait(_CONTROL_POLL_SECONDS):
+            with self._supervisor_lock:
+                self._poll_control_safety()
+
+    def _poll_control_safety(self) -> None:
+        """Check the owner-only stop request and input deadlines under the supervisor lock."""
+        if self._stop.is_set() or not self._runtime_files.owns_control:
+            return
+        try:
+            should_stop = self._runtime_files.consume_stop()
+        except (OSError, RuntimeError) as exc:
+            self._last_error = f"emergency-stop channel failed: {exc}"
+            should_stop = True
+        if should_stop:
+            self._emergency_stop()
+        else:
+            self._supervisor.check_control_deadlines(monotonic_ns())
 
     def _arm(self) -> None:
         now = monotonic_ns()
@@ -459,8 +514,10 @@ class AlphaLocalWebApplication:
     def _emergency_stop(self) -> None:
         self._stop.set()
         with self._supervisor_lock:
-            self._supervisor.emergency_stop()
-        self._runtime_files.release_control()
+            try:
+                self._supervisor.emergency_stop()
+            finally:
+                self._runtime_files.release_control()
 
     def _handler_type(self) -> type[BaseHTTPRequestHandler]:
         application = self

@@ -25,6 +25,7 @@ DBUS_BUS = "org.freedesktop.DBus"
 DBUS_PATH = "/org/freedesktop/DBus"
 DBUS_INTERFACE = "org.freedesktop.DBus"
 PEER_INTERFACE = "org.freedesktop.DBus.Peer"
+CONTROL_CALL_TIMEOUT_SECONDS = 0.1
 
 
 class PortalTransportError(RuntimeError):
@@ -193,9 +194,10 @@ class PortalTransport:
                 0x20,
                 state,
             ],
+            timeout_seconds=CONTROL_CALL_TIMEOUT_SECONDS,
         )
 
-    async def close_session(self, session_path: str) -> None:
+    async def close_session(self, session_path: str, *, control: bool = False) -> None:
         await self._method_return(
             PORTAL_BUS,
             validate_object_path(session_path, description="portal session"),
@@ -203,6 +205,7 @@ class PortalTransport:
             "Close",
             "",
             [],
+            timeout_seconds=CONTROL_CALL_TIMEOUT_SECONDS if control else None,
         )
 
     async def _request(
@@ -234,10 +237,15 @@ class PortalTransport:
         member: str,
         signature: str,
         body: list[object],
+        *,
+        timeout_seconds: float | None = None,
     ) -> Any:
         message = _message(destination, path, interface, member, signature, body)
         try:
-            reply = await asyncio.wait_for(self._bus.call(message), self._timeout_seconds)
+            reply = await asyncio.wait_for(
+                self._bus.call(message),
+                self._timeout_seconds if timeout_seconds is None else timeout_seconds,
+            )
         except TimeoutError as exc:
             raise PortalTransportTimeout(f"portal {member} call timed out") from exc
         except Exception as exc:

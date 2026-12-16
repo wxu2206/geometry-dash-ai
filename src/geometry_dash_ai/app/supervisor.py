@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import monotonic_ns
 
-from geometry_dash_ai.app.models import DashboardSnapshot, Readiness, readiness_from_snapshot
+from geometry_dash_ai.app.models import (
+    DashboardSnapshot,
+    Readiness,
+    has_fresh_mode_evidence,
+    readiness_from_snapshot,
+)
 from geometry_dash_ai.app.state import ApplicationStateMachine, AppState
 from geometry_dash_ai.control.backend import ActionBackend
 from geometry_dash_ai.control.guarded import ControlLimits, GuardedActionController
@@ -104,6 +109,10 @@ class RuntimeSupervisor:
     def attach_control(self, backend: ActionBackend, limits: ControlLimits | None = None) -> None:
         if self.state.state is not AppState.SHADOW:
             raise RuntimeError("live-control permission may only be requested from Shadow mode")
+        if self._controller is not None:
+            if self._controller.permission_healthy:
+                raise RuntimeError("live-control permission is already attached")
+            self._controller.close()
         self.state.transition(AppState.CONTROL_PERMISSION, "requesting keyboard-only permission")
         if not backend.permission_granted or not backend.healthy:
             backend.close()
@@ -122,7 +131,7 @@ class RuntimeSupervisor:
         self.state.transition(AppState.ARMED, "live AI armed; waiting for explicit start")
 
     def readiness(self, snapshot: PerceptionSnapshot, now_ns: int) -> Readiness:
-        return readiness_from_snapshot(
+        readiness = readiness_from_snapshot(
             snapshot,
             now_ns,
             control_healthy=(
@@ -132,6 +141,7 @@ class RuntimeSupervisor:
             planner_healthy=True,
             maximum_frame_age_ms=self.limits.decision_maximum_age_ms,
         )
+        return replace(readiness, mode=readiness.mode and has_fresh_mode_evidence(snapshot))
 
     def start(self, now_ns: int) -> None:
         if self.state.state is not AppState.ARMED or self._controller is None:
@@ -149,7 +159,10 @@ class RuntimeSupervisor:
         completion_visual_cue: bool = False,
     ) -> tuple[Readiness, RunObservation]:
         now = self._clock_ns() if now_ns is None else now_ns
-        controller_healthy = self._controller is not None and self._controller.running
+        controller_healthy = (
+            self._controller is not None and self._controller.running
+            and self._controller.permission_healthy
+        )
         readiness = readiness_from_snapshot(
             snapshot,
             now,
@@ -162,7 +175,6 @@ class RuntimeSupervisor:
         if self.state.state is AppState.RETRYING:
             assert self._controller is not None
             self._controller.heartbeat(now)
-            self._controller.tick(now)
             if run.phase is RunPhase.ACTIVE:
                 self._attempt += 1
                 self._attempt_started_ns = now
@@ -199,9 +211,14 @@ class RuntimeSupervisor:
             self._fail_closed(f"live readiness lost: {', '.join(readiness.failures)}")
             return readiness, run
         try:
+            if not has_fresh_mode_evidence(snapshot):
+                # A portal can change the raw mode before the tracker settles.
+                self._controller.set_held(False, now, now)
+                self._predicted_action = "WAIT FOR CURRENT PLAYER MODE"
+                self._risk = "unknown"
+                return replace(readiness, mode=False), run
             self._plan_and_dispatch(snapshot, now)
             self._controller.heartbeat(now)
-            self._controller.tick(now)
         except Exception as exc:
             self._fail_closed(f"controller/planner error: {exc}")
         return readiness, run
@@ -339,6 +356,14 @@ class RuntimeSupervisor:
             self._controller.close()
         self.state.stop("application shutdown")
 
+    def check_control_deadlines(self, now_ns: int) -> None:
+        """Release expired input even when no new observation can be processed."""
+        if self._controller is not None:
+            try:
+                self._controller.tick(now_ns)
+            except Exception as exc:
+                self.degrade(f"controller watchdog: {exc}")
+
     def dashboard(self, snapshot: PerceptionSnapshot | None = None) -> DashboardSnapshot:
         player = None if snapshot is None else snapshot.tracked_player
         geometry = None if snapshot is None else snapshot.fused_geometry
@@ -407,7 +432,8 @@ class RuntimeSupervisor:
                 self._action_latency_seconds / self._cube_physics.time_step
             )
             if (
-                cube_decision.jump_delay_frames is not None
+                cube_decision.selected_candidate.trajectory.samples[0].grounded
+                and cube_decision.jump_delay_frames is not None
                 and cube_decision.jump_delay_frames <= latency_frames
             ):
                 should_tap = True

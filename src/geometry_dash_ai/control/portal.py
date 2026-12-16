@@ -143,7 +143,7 @@ class KdeRemoteDesktopActionBackend:
         except Exception as exc:
             self._healthy = False
             raise ControlPermissionLost(
-                "KDE keyboard-control permission ended; the action key was released"
+                "KDE keyboard-control delivery failed; keyboard session must close"
             ) from exc
 
     def close(self) -> None:
@@ -166,7 +166,7 @@ class KdeRemoteDesktopActionBackend:
 
     async def _close_session(self) -> None:
         assert self._transport is not None and self._session_path is not None
-        await self._transport.close_session(self._session_path)
+        await self._transport.close_session(self._session_path, control=True)
 
 
 def _remote_success(response: PortalResponse) -> dict[str, object]:

@@ -30,6 +30,18 @@ class Readiness:
         return tuple(field.name for field in fields(self) if not getattr(self, field.name))
 
 
+def has_fresh_mode_evidence(snapshot: PerceptionSnapshot) -> bool:
+    """Require the current detection to corroborate the accepted player track."""
+    player, detection, frame = snapshot.tracked_player, snapshot.raw_player, snapshot.frame
+    return (
+        detection is not None
+        and player.lost_frames == 0
+        and player.mode is detection.mode
+        and player.frame_index == detection.frame_index == frame.sequence
+        and player.timestamp_ns == detection.timestamp_ns == frame.timestamp_ns
+    )
+
+
 def readiness_from_snapshot(
     snapshot: PerceptionSnapshot,
     now_ns: int,
@@ -46,7 +58,11 @@ def readiness_from_snapshot(
         frame_fresh=0 <= age_ns <= int(maximum_frame_age_ms * 1_000_000.0),
         player=player.bounds is not None and player.confidence >= 0.5,
         mode=player.mode in {PlayerMode.CUBE, PlayerMode.SHIP},
-        geometry=snapshot.fused_geometry.confidence >= 0.35,
+        geometry=(
+            snapshot.local_geometry is not None
+            and not snapshot.perception_unreliable
+            and snapshot.fused_geometry.confidence >= 0.35
+        ),
         tracking=player.lost_seconds <= 0.25 and player.lost_frames <= 2,
         scroll=abs(snapshot.scroll.speed_px_s) <= 10_000.0,
         physics=physics_ready,

@@ -238,6 +238,30 @@ class SupervisorTests(unittest.TestCase):
             supervisor._ship_decision(snapshot)
         self.assertEqual(planner.call_args.args[0].vx, 165.0)
 
+    def test_live_dispatch_releases_while_raw_mode_and_track_disagree(self) -> None:
+        snapshot = build_pipeline(AppConfig()).process(frame(scene()))
+        assert snapshot.raw_player is not None
+        ambiguous = replace(snapshot, raw_player=replace(snapshot.raw_player, mode=PlayerMode.SHIP))
+        supervisor = self._shadow()
+        backend = MockActionBackend()
+        supervisor.attach_control(backend)
+        now = snapshot.frame.timestamp_ns
+        self.assertFalse(supervisor.readiness(ambiguous, now).mode)
+        supervisor.arm(now, _ready())
+        supervisor.start(now)
+        controller = supervisor.controller
+        assert controller is not None
+        controller.set_held(True, now, now)
+        with patch.object(supervisor, "_plan_and_dispatch") as dispatch:
+            readiness, _ = supervisor.process(ambiguous, now + 16_666_667)
+        dispatch.assert_not_called()
+        self.assertFalse(readiness.mode)
+        self.assertFalse(backend.held)
+        self.assertIs(supervisor.state.state, AppState.RUNNING)
+        supervisor.check_control_deadlines(now + 260_000_000)
+        self.assertIs(supervisor.state.state, AppState.DEGRADED)
+        supervisor.close()
+
     def test_retry_waits_for_two_visible_reset_frames(self) -> None:
         supervisor = self._shadow()
         backend = MockActionBackend()

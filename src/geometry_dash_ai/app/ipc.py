@@ -52,6 +52,10 @@ class LocalRuntimeFiles:
         self.stop_path.unlink()
         return True
 
+    @property
+    def owns_control(self) -> bool:
+        return self._lock_descriptor is not None
+
     def acquire_control(self) -> None:
         if self._lock_descriptor is not None:
             return

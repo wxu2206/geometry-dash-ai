@@ -11,6 +11,8 @@ from dbus_next import Message, Variant
 from dbus_next.constants import MessageType
 
 from geometry_dash_ai.capture.portal import KdeScreenCastPortal
+from geometry_dash_ai.control.backend import ControlPermissionLost
+from geometry_dash_ai.control.guarded import GuardedActionController
 from geometry_dash_ai.control.portal import KdeRemoteDesktopActionBackend
 from geometry_dash_ai.portal_transport import (
     PORTAL_BUS,
@@ -217,6 +219,40 @@ class PortalTransportTests(unittest.TestCase):
             self.assertFalse(any(message.member == "Introspect" for message in bus.calls))
         finally:
             bus.close_fds()
+
+    def test_lost_key_reply_uses_short_deadline_and_closes_keyboard_session(self) -> None:
+        class LostReplyBus(_FakeMessageBus):
+            disconnected = False
+
+            async def call(self, message: Message) -> Message:
+                reply = await super().call(message)
+                if message.member == "NotifyKeyboardKeysym":
+                    await asyncio.get_running_loop().create_future()
+                return reply
+
+            def disconnect(self) -> None:
+                self.disconnected = True
+
+        with (
+            patch("dbus_next.aio.MessageBus", LostReplyBus),
+            patch("geometry_dash_ai.portal_transport.CONTROL_CALL_TIMEOUT_SECONDS", 0.001),
+        ):
+            backend = KdeRemoteDesktopActionBackend()
+            bus = backend._bus
+            assert isinstance(bus, LostReplyBus)
+            try:
+                controller = GuardedActionController(backend)
+                controller.arm(1_000_000_000)
+                controller.start(1_000_000_001)
+                with self.assertRaises(ControlPermissionLost):
+                    controller.tap(1_000_000_002, 1_100_000_000)
+                self.assertFalse(controller.armed)
+                methods = [message.member for message in bus.calls]
+                self.assertEqual(methods[-2:], ["NotifyKeyboardKeysym", "Close"])
+                self.assertTrue(bus.disconnected)
+            finally:
+                backend.close()
+                bus.close_fds()
 
     def test_response_failure_malformed_data_and_path_validation_are_rejected(self) -> None:
         self.assertEqual(
