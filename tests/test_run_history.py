@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -43,15 +45,49 @@ class RunHistoryTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             store = RunHistoryStore(Path(directory), maximum_bytes=4_096)
             store.path.parent.mkdir(parents=True)
-            previous = b'{"attempt":1}\n' * 400
+            previous = b'{"attempt":1}\n' * 285
             store.path.write_bytes(previous)
             with (
                 patch("geometry_dash_ai.safe_io.os.write", side_effect=OSError("full")),
-                self.assertRaises(OSError),
+                self.assertRaisesRegex(OSError, "full"),
             ):
-                store._compact()
+                store.append(RunSummary(1, 0, 1, "dead", "cube", "spike", 0.8, 1))
             self.assertEqual(store.path.read_bytes(), previous)
             self.assertEqual(tuple(store.path.parent.glob(".*.tmp")), ())
+
+    def test_concurrent_appends_keep_each_summary(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def append(attempt: int) -> None:
+                RunHistoryStore(root).append(
+                    RunSummary(attempt, attempt, attempt + 1, "dead", "cube", None, 0.8, 1),
+                )
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(append, range(1, 25)))
+            history = RunHistoryStore(root).recent()
+            self.assertCountEqual((summary.attempt for summary in history), range(1, 25))
+
+    def test_history_rejects_fifo_and_symlink_substitutions(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = RunHistoryStore(root)
+            store.path.parent.mkdir(parents=True)
+            target = root / "target.jsonl"
+            target.write_bytes(b"unchanged")
+            store.path.symlink_to(target)
+            with self.assertRaises(OSError):
+                store.recent()
+            with self.assertRaises(OSError):
+                store.clear()
+            self.assertEqual(target.read_bytes(), b"unchanged")
+            store.path.unlink()
+            os.mkfifo(store.path)
+            with self.assertRaisesRegex(OSError, "regular file"):
+                store.recent()
+            with self.assertRaisesRegex(OSError, "regular file"):
+                store.append(RunSummary(1, 0, 1, "dead", "cube", None, 0.8, 1))
 
 
 if __name__ == "__main__":

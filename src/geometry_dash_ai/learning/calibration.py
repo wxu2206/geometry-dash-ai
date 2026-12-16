@@ -9,9 +9,10 @@ from pathlib import Path
 
 import numpy as np
 
-from geometry_dash_ai.safe_io import atomic_owner_write
+from geometry_dash_ai.safe_io import atomic_owner_write, open_local_directory, read_bounded_file
 
 CALIBRATION_SCHEMA_VERSION = 1
+MAX_CALIBRATION_BYTES = 16 * 1024
 
 
 class CalibrationInvalid(ValueError):
@@ -50,7 +51,10 @@ class PhysicsCalibration:
     revision: int = 0
 
     def __post_init__(self) -> None:
-        if self.schema_version != CALIBRATION_SCHEMA_VERSION:
+        if (
+            type(self.schema_version) is not int
+            or self.schema_version != CALIBRATION_SCHEMA_VERSION
+        ):
             raise CalibrationInvalid("unsupported calibration schema")
         numeric = (
             self.gravity,
@@ -63,7 +67,10 @@ class PhysicsCalibration:
             self.uncertainty,
         )
         if not all(
-            isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value)
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and abs(value) <= 10_000.0
+            and isfinite(value)
             for value in numeric
         ):
             raise CalibrationInvalid("calibration values must be finite")
@@ -79,7 +86,10 @@ class PhysicsCalibration:
             raise CalibrationInvalid("detection latency is outside safe bounds")
         if not 0.0 <= self.uncertainty <= 1.0:
             raise CalibrationInvalid("calibration uncertainty is outside bounds")
-        if not 0 <= self.sample_count <= 1_000_000 or not 0 <= self.revision <= 1_000_000:
+        if any(
+            type(count) is not int or not 0 <= count <= 1_000_000
+            for count in (self.sample_count, self.revision)
+        ):
             raise CalibrationInvalid("calibration counters are outside bounds")
 
 
@@ -168,9 +178,6 @@ class CalibrationStore:
             raise CalibrationInvalid("calibration path escapes the project data directory")
 
     def save(self, current: PhysicsCalibration, known_good: PhysicsCalibration) -> None:
-        if self.path.is_symlink() or self.path.parent.is_symlink():
-            raise CalibrationInvalid("refusing to write calibration through a symlink")
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(
             {
                 "schema_version": CALIBRATION_SCHEMA_VERSION,
@@ -181,15 +188,18 @@ class CalibrationStore:
             sort_keys=True,
         ).encode("utf-8")
         try:
-            atomic_owner_write(self.path, payload)
+            with open_local_directory(self.path.parent, create=True) as parent:
+                atomic_owner_write(self.path, payload, directory_fd=parent)
         except OSError as exc:
-            raise CalibrationInvalid("could not complete calibration write") from exc
+            raise CalibrationInvalid(f"could not complete calibration write: {exc}") from exc
 
     def load(self) -> tuple[PhysicsCalibration, PhysicsCalibration]:
         try:
-            decoded = json.loads(self.path.read_text(encoding="utf-8"))
+            payload = read_bounded_file(self.path, MAX_CALIBRATION_BYTES, nofollow_parents=True)
+            decoded = json.loads(payload.decode("utf-8"))
             if (
                 not isinstance(decoded, dict)
+                or type(decoded.get("schema_version")) is not int
                 or decoded.get("schema_version") != CALIBRATION_SCHEMA_VERSION
             ):
                 raise CalibrationInvalid("calibration file schema is invalid")
@@ -198,5 +208,5 @@ class CalibrationStore:
             if not isinstance(current, dict) or not isinstance(known_good, dict):
                 raise CalibrationInvalid("calibration file content is invalid")
             return PhysicsCalibration(**current), PhysicsCalibration(**known_good)
-        except (OSError, json.JSONDecodeError, TypeError, CalibrationInvalid) as exc:
+        except (OSError, TypeError, ValueError, RecursionError) as exc:
             raise CalibrationInvalid(f"could not load calibration safely: {exc}") from exc

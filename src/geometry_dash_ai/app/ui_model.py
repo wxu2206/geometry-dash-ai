@@ -26,7 +26,7 @@ def buttons_for(state: AppState, *, control_permission: bool) -> ButtonState:
     active = state not in {AppState.STOPPING, AppState.STOPPED}
     return ButtonState(
         setup=state in {AppState.SETUP_REQUIRED, AppState.READY, AppState.ERROR},
-        reset=state in {AppState.SETUP_REQUIRED, AppState.READY, AppState.ERROR},
+        reset=active,
         diagnostics=active,
         observe=state in {AppState.READY, AppState.DEGRADED},
         shadow=state is AppState.OBSERVING,

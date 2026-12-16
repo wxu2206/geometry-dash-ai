@@ -79,7 +79,23 @@ class TelemetryTests(unittest.TestCase):
                     self.assertTrue(writer.truncated)
             finally:
                 os.chdir(previous)
-            self.assertLess((root / "data" / "runs" / "shadow.jsonl").stat().st_size, 3_000)
+            self.assertLessEqual((root / "data" / "runs" / "shadow.jsonl").stat().st_size, 1_024)
+
+    def test_shadow_writer_rejects_symlinked_telemetry_directory(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "data").mkdir()
+            other = root / "other"
+            other.mkdir()
+            (root / "data" / "runs").symlink_to(other, target_is_directory=True)
+            previous = Path.cwd()
+            os.chdir(root)
+            try:
+                with self.assertRaises(OSError), ShadowTelemetryWriter(Path("shadow.jsonl")):
+                    self.fail("shadow writer followed a symlink")
+            finally:
+                os.chdir(previous)
+            self.assertFalse((other / "shadow.jsonl").exists())
 
 
 if __name__ == "__main__":

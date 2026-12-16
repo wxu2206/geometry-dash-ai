@@ -6,21 +6,23 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from geometry_dash_ai.config.settings import AppConfig, config_from_dict
+from geometry_dash_ai.config.settings import (
+    MAX_CONFIG_BYTES,
+    AppConfig,
+    ConfigError,
+    config_from_dict,
+)
 from geometry_dash_ai.safe_io import atomic_owner_write
 
 
 def save_local_config(project_root: Path, config: AppConfig) -> Path:
     """Save known typed fields to ``config/local.toml`` with owner-only access."""
     root = project_root.resolve()
-    directory = (root / "config").resolve()
-    if root not in directory.parents or directory.is_symlink():
-        raise ValueError("refusing an unsafe local configuration directory")
-    destination = directory / "local.toml"
-    if destination.is_symlink():
-        raise ValueError("refusing to write local configuration through a symlink")
+    destination = root / "config" / "local.toml"
     validated = config_from_dict(asdict(config))
     payload = _toml(validated).encode("utf-8")
+    if len(payload) > MAX_CONFIG_BYTES:
+        raise ConfigError("local settings exceed the configuration size limit")
     atomic_owner_write(destination, payload)
     return destination
 
@@ -47,9 +49,6 @@ def _toml(config: AppConfig) -> str:
         f"latest_frame_capacity = {capture.latest_frame_capacity}\n\n"
         "[control]\n"
         f"enabled = {_boolean(control.enabled)}\n"
-        f"emergency_stop_key = {_quote(control.emergency_stop_key)}\n"
-        f"pause_key = {_quote(control.pause_key)}\n"
-        f"manual_override = {_boolean(control.manual_override)}\n"
         f"action_interval_ms = {control.action_interval_ms}\n"
         f"backend = {_quote(control.backend)}\n"
         f"action_key = {_quote(control.action_key)}\n"
@@ -61,7 +60,8 @@ def _toml(config: AppConfig) -> str:
         f"arming_timeout_seconds = {control.arming_timeout_seconds}\n"
         f"maximum_attempts = {control.maximum_attempts}\n"
         f"auto_retry = {_boolean(control.auto_retry)}\n"
-        f"retry_cooldown_seconds = {control.retry_cooldown_seconds}\n\n"
+        f"retry_cooldown_seconds = {control.retry_cooldown_seconds}\n"
+        f"ship_response_latency_seconds = {control.ship_response_latency_seconds}\n\n"
         "[visualization]\n"
         f"enabled = {_boolean(config.visualization.enabled)}\n"
         f"show_alternatives = {_boolean(config.visualization.show_alternatives)}\n"

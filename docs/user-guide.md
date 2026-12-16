@@ -67,34 +67,42 @@ The log stays at `data/runs/manual-check.jsonl` and contains no images.
 
 ## Live mode
 
-Live mode is experimental and must be tested with attention available:
+Live mode is experimental and requires supervision.
 
-1. Enable live control in Setup and check the on-screen acknowledgment.
-2. Establish healthy Observe and Shadow operation.
-3. Click Request Live Control and approve keyboard access in KDE.
-4. Confirm the dashboard says permission granted but not armed.
-5. Click Arm AI and watch the 3–2–1 warning countdown.
-6. Click Start AI while Geometry Dash is the intended target.
+1. Enable the live-control workflow in Setup.
+2. Select the Geometry Dash window in KDE's capture chooser. Check the preview in
+   Observe, then enter Shadow.
+3. Read the keyboard-focus warning. Check the acknowledgement, select Request Live
+   Control, and approve keyboard access in KDE.
+4. Acknowledge the warning again and select Arm AI. The dashboard shows a three-second
+   countdown before it checks readiness and arms. Arming leaves input released.
+5. Acknowledge the warning and select Start AI. Focus Geometry Dash during the
+   three-second countdown. Resume follows the same process.
 
 The backend requests keyboard only and can emit only Space. Cube mode issues
 bounded taps from a visually supported position. Ship mode executes only the first
 held/released portion of a bounded short-horizon plan, then observes and replans.
 When the current detection and smoothed mode disagree, the controller releases
 the current action and waits for them to agree before dispatching another action.
-The dashboard cannot verify which window has keyboard focus. Keep Geometry Dash
-focused during live control and use Emergency Stop before switching applications.
+The dashboard cannot verify which window has keyboard focus. The capture preview and
+the acknowledgement provide no focus measurement. Keep Geometry Dash focused during
+live control and use Emergency Stop before switching applications.
 
 Capture freshness, player/mode/geometry/tracking/physics/planner readiness and
 permission health are checked before action dispatch. Borderline or unknown state
-means release and stop, even when that causes an in-game death.
+releases input. For live ship prediction, `[control].ship_response_latency_seconds`
+accepts 0 to 0.25 seconds in local configuration. Its default is zero until a response
+delay can be measured. The model keeps pending commands and accounts for capture age.
+Portal acknowledgements time the notification call. Game application time is modeled.
 
 ## Death, retry, completion, and history
 
 Death requires several missing-player frames plus stopped scene motion. A single
-miss is not death. Auto retry uses this visual state, a cooldown, and the same
-bounded Space tap; it never uses an elapsed-level timer. The default session limit
-is 25 attempts and 30 minutes. Visual completion disarms and prevents another
-run. Compact summaries are capped at 5 MiB in `data/runs/history.jsonl`.
+miss is not death. Auto retry is off by default. When explicitly enabled for a
+supervised session, it uses visual death, a cooldown, healthy keyboard permission,
+and a bounded Space tap. The default session limit is 25 attempts and 30 minutes.
+Visual completion disarms and prevents another run. Compact summaries are capped
+at 5 MiB in `data/runs/history.jsonl`.
 
 The visual signals are conservative preparation and have not yet been validated
 across a live full Stereo Madness run. Watch the state banner and intervene when
@@ -114,6 +122,9 @@ The local command writes an owner-only runtime flag. The instance that owns live
 control checks it independently of capture. Emergency Stop and application shutdown
 release Space and close RemoteDesktop before waiting for capture and dashboard cleanup.
 Only one app can own live control. Observe-only instances leave the request for that owner.
+The dashboard button and the CLI command are the available stop controls. Legacy
+`emergency_stop_key`, `pause_key`, and `manual_override` entries load for compatibility
+and are omitted when settings are saved again. F12 has no assigned action.
 
 ## Data and reset
 
@@ -122,10 +133,16 @@ by Git. Frames are not uploaded. Diagnostic frame saving is off by default; if
 explicitly enabled, event snapshots may contain unrelated screen content when a
 monitor source was selected.
 
-The Setup/Ready dashboard provides Reset Local Data with confirmation. It removes
-only `config/local.toml`, `data/calibration/physics.json`, and
-`data/runs/history.jsonl`; explicit diagnostic event frames are deliberately left
-untouched. Restart afterward. The next launch falls back to setup/defaults.
+Reset Local Data stops capture, releases input, discards pending commands, and
+returns the running dashboard to Setup Required with factory defaults. It removes
+`config/local.toml` and `data/calibration/physics.json`. Select Include run history
+when resetting to also remove `data/runs/history.jsonl`. Diagnostic frames stay on
+disk. A cleanup failure leaves the dashboard in Setup Required and reports the
+file error. Reset can be retried from there.
+
+Configuration files are capped at 64 KiB each, and physics calibration at 16 KiB.
+Reads check the open file and enforce the byte limit during reading. Settings and
+calibration publish a complete replacement atomically.
 
 ## Troubleshooting
 

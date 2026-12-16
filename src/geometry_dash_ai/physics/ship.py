@@ -16,6 +16,7 @@ from geometry_dash_ai.physics.geometry import (
 
 MAX_SHIP_STEPS = 240
 MAX_SHIP_RESPONSE_SECONDS = 0.25
+MAX_SHIP_COMMAND_START_SECONDS = 0.5
 MAX_SHIP_PENDING_EDGES = 32
 _EPSILON = 1e-10
 
@@ -187,8 +188,12 @@ def simulate_ship_trajectory(
     *,
     input_state: ShipInputState | None = None,
     tail_steps: int = 0,
+    command_start_seconds: float = 0.0,
 ) -> ShipTrajectory:
-    """Forecast commanded inputs and hold the final command during an optional tail."""
+    """Forecast from the observation, with new commands beginning at the requested offset.
+
+    Pending input stays relative to the observation. An optional tail extends the final command.
+    """
     if not isinstance(initial, ShipState) or not isinstance(parameters, ShipPhysicsParameters):
         raise ValueError("ship state or physics parameters are invalid")
     if not isinstance(actions, tuple) or not actions or len(actions) > 8:
@@ -199,6 +204,9 @@ def simulate_ship_trajectory(
         raise ValueError("ship segment length must be within 1..30 steps")
     if type(tail_steps) is not int or tail_steps < 0:
         raise ValueError("ship tail length must be a nonnegative number of steps")
+    require_finite("ship command start time", command_start_seconds)
+    if not 0.0 <= command_start_seconds <= MAX_SHIP_COMMAND_START_SECONDS:
+        raise ValueError("ship command start time is outside bounds")
     steps = len(actions) * segment_steps + tail_steps
     if steps > MAX_SHIP_STEPS:
         raise ValueError("ship trajectory exceeds bounded step count")
@@ -208,18 +216,22 @@ def simulate_ship_trajectory(
         raise ValueError("ship input history is invalid")
     controls = input_state or ShipInputState(initial.held, initial.held)
     _validate_history_delay(controls, parameters.response_latency_seconds)
-    return _simulate(initial, geometry, parameters, actions, segment_steps, steps, controls)
+    return _simulate(
+        initial, geometry, parameters, actions, segment_steps, steps, controls,
+        command_start_seconds,
+    )
 
 
 def _command_edges(
     controls: ShipInputState, actions: tuple[bool, ...], segment_seconds: float, delay: float,
+    command_start_seconds: float,
 ) -> tuple[tuple[float, bool], ...]:
     pending = [(edge.remaining_seconds, edge.held) for edge in controls.pending]
     commanded = controls.commanded_held
     for index, held in enumerate(actions):
         if held is commanded:
             continue
-        effective_at = index * segment_seconds + delay
+        effective_at = command_start_seconds + index * segment_seconds + delay
         if pending and abs(effective_at - pending[-1][0]) <= _EPSILON:
             pending.pop()
         else:
@@ -236,10 +248,12 @@ def _simulate(
     segment_steps: int,
     steps: int,
     controls: ShipInputState,
+    command_start_seconds: float,
 ) -> ShipTrajectory:
     dt = parameters.time_step
     edges = _command_edges(
         controls, actions, segment_steps * dt, parameters.response_latency_seconds,
+        command_start_seconds,
     )
     held = controls.effective_held
     samples = [initial if initial.held is held else replace(initial, held=held)]

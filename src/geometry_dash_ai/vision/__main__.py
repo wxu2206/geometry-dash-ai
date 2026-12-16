@@ -50,7 +50,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    config = load_config(args.config, args.local_config if args.local_config.exists() else None)
+    config = load_config(args.config, args.local_config)
     configure_logging(config.logging.level)
     region = CaptureRegion(
         config.capture.left,

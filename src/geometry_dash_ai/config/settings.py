@@ -8,6 +8,11 @@ from math import isfinite
 from pathlib import Path
 from typing import Any
 
+from geometry_dash_ai.physics.ship import MAX_SHIP_RESPONSE_SECONDS
+from geometry_dash_ai.safe_io import read_bounded_file
+
+MAX_CONFIG_BYTES = 64 * 1024
+
 
 class ConfigError(ValueError):
     """Raised when configuration is missing, malformed, or unsafe."""
@@ -30,9 +35,6 @@ class CaptureConfig:
 @dataclass(frozen=True, slots=True)
 class ControlConfig:
     enabled: bool = False
-    emergency_stop_key: str = "f12"
-    pause_key: str = "f10"
-    manual_override: bool = True
     action_interval_ms: float = 16.667
     backend: str = "portal"
     action_key: str = "space"
@@ -43,8 +45,9 @@ class ControlConfig:
     maximum_session_seconds: float = 1_800.0
     arming_timeout_seconds: float = 30.0
     maximum_attempts: int = 25
-    auto_retry: bool = True
+    auto_retry: bool = False
     retry_cooldown_seconds: float = 1.0
+    ship_response_latency_seconds: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,13 +137,18 @@ def _merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def _read_toml(path: Path) -> dict[str, Any]:
+def _read_toml(path: Path, *, optional: bool = False) -> dict[str, Any]:
     try:
-        with path.open("rb") as stream:
-            parsed = tomllib.load(stream)
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+        source = read_bounded_file(path, MAX_CONFIG_BYTES, nofollow_parents=True)
+        if not source.strip():
+            raise ConfigError(f"configuration file is empty: {path}")
+        return tomllib.loads(source.decode("utf-8"))
+    except FileNotFoundError as exc:
+        if optional:
+            return {}
         raise ConfigError(f"could not load configuration {path}: {exc}") from exc
-    return parsed
+    except (OSError, UnicodeError, RecursionError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"could not load configuration {path}: {exc}") from exc
 
 
 def _reject_unknown(section: str, values: dict[str, Any], allowed: set[str]) -> None:
@@ -168,7 +176,17 @@ def config_from_dict(data: dict[str, Any]) -> AppConfig:
         raise ConfigError(f"unknown configuration section(s): {names}")
 
     capture = _section(data, "capture")
-    control = _section(data, "control")
+    control = dict(_section(data, "control"))
+    # Accept configurations saved before the unused shortcut fields were removed.
+    for name in ("emergency_stop_key", "pause_key"):
+        if name in control:
+            key = control.pop(name)
+            if not isinstance(key, str) or not key.strip() or len(key) > 64:
+                raise ConfigError(
+                    f"control.{name} must be a non-empty string of at most 64 characters"
+                )
+    if not isinstance(control.pop("manual_override", True), bool):
+        raise ConfigError("control.manual_override must be a boolean")
     visualization = _section(data, "visualization")
     recording = _section(data, "recording")
     vision = _section(data, "vision")
@@ -201,9 +219,6 @@ def config_from_dict(data: dict[str, Any]) -> AppConfig:
         control,
         {
             "enabled",
-            "emergency_stop_key",
-            "pause_key",
-            "manual_override",
             "action_interval_ms",
             "backend",
             "action_key",
@@ -216,6 +231,7 @@ def config_from_dict(data: dict[str, Any]) -> AppConfig:
             "maximum_attempts",
             "auto_retry",
             "retry_cooldown_seconds",
+            "ship_response_latency_seconds",
         },
     )
     _reject_unknown(
@@ -291,7 +307,7 @@ def config_from_dict(data: dict[str, Any]) -> AppConfig:
 
 
 def _validate(config: AppConfig) -> None:
-    if config.schema_version != 1:
+    if type(config.schema_version) is not int or config.schema_version != 1:
         raise ConfigError("unsupported configuration schema_version")
     integer_values = {
         "capture.left": config.capture.left,
@@ -321,7 +337,6 @@ def _validate(config: AppConfig) -> None:
     boolean_values = {
         "control.enabled": config.control.enabled,
         "control.auto_retry": config.control.auto_retry,
-        "control.manual_override": config.control.manual_override,
         "visualization.enabled": config.visualization.enabled,
         "visualization.show_alternatives": config.visualization.show_alternatives,
         "visualization.show_confidence": config.visualization.show_confidence,
@@ -363,7 +378,10 @@ def _validate(config: AppConfig) -> None:
         ):
             raise ConfigError(f"{name} must be a positive finite number")
     bounded_floats = {
-        "calibration.learning_rate": (config.calibration.learning_rate, 0.0, 1.0),
+        "calibration.learning_rate": (config.calibration.learning_rate, 0.001, 0.25),
+        "control.ship_response_latency_seconds": (
+            config.control.ship_response_latency_seconds, 0.0, MAX_SHIP_RESPONSE_SECONDS,
+        ),
         "planning.safety_margin_px": (config.planning.safety_margin_px, 0.0, 1_000_000.0),
         "planning.uncertainty_weight": (
             config.planning.uncertainty_weight,
@@ -380,8 +398,8 @@ def _validate(config: AppConfig) -> None:
             or not minimum <= value <= maximum
         ):
             raise ConfigError(f"{name} must be finite and in [{minimum}, {maximum}]")
-    if config.calibration.learning_rate == 0:
-        raise ConfigError("calibration.learning_rate must be in (0, 1]")
+    if not 6 <= config.calibration.minimum_observations <= 1_000:
+        raise ConfigError("calibration.minimum_observations must be in [6, 1000]")
     if not 1 <= config.capture.width <= 7_680 or not 1 <= config.capture.height <= 4_320:
         raise ConfigError("capture dimensions must be within 1..7680 by 1..4320")
     if not 1 <= config.capture.target_fps <= 240:
@@ -457,14 +475,8 @@ def _validate(config: AppConfig) -> None:
     for name, (value, minimum, maximum) in bounded_integers.items():
         if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
             raise ConfigError(f"{name} must be an integer in [{minimum}, {maximum}]")
-    if config.control.backend not in {"portal", "mock"}:
+    if config.control.backend not in ("portal", "mock"):
         raise ConfigError("control.backend must be 'portal' or 'mock'")
-    for name, key in (
-        ("control.emergency_stop_key", config.control.emergency_stop_key),
-        ("control.pause_key", config.control.pause_key),
-    ):
-        if not isinstance(key, str) or not key.strip() or len(key) > 64:
-            raise ConfigError(f"{name} must be a non-empty string of at most 64 characters")
     if config.control.action_key != "space":
         raise ConfigError("control.action_key is restricted to 'space'")
     if not 10.0 <= config.control.tap_duration_ms <= config.control.maximum_hold_ms <= 1_000.0:
@@ -496,6 +508,9 @@ def _validate(config: AppConfig) -> None:
 def load_config(default_path: Path, local_path: Path | None = None) -> AppConfig:
     """Load defaults and an optional machine-local override."""
     data = _read_toml(default_path)
-    if local_path is not None and local_path.exists():
-        data = _merge(data, _read_toml(local_path))
+    if local_path is not None:
+        try:
+            data = _merge(data, _read_toml(local_path, optional=True))
+        except RecursionError as exc:
+            raise ConfigError("configuration nesting is too deep") from exc
     return config_from_dict(data)

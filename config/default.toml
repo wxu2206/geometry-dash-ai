@@ -14,9 +14,7 @@ latest_frame_capacity = 1
 
 [control]
 enabled = false
-emergency_stop_key = "f12"
-pause_key = "f10"
-manual_override = true
+# Use dashboard Emergency Stop or `geometry-dash-ai stop`.
 action_interval_ms = 16.667
 backend = "portal"
 action_key = "space"
@@ -27,8 +25,10 @@ heartbeat_timeout_ms = 250.0
 maximum_session_seconds = 1800.0
 arming_timeout_seconds = 30.0
 maximum_attempts = 25
-auto_retry = true
+auto_retry = false
 retry_cooldown_seconds = 1.0
+# Use an independently measured ship command-to-application delay, in seconds.
+ship_response_latency_seconds = 0.0
 
 [visualization]
 enabled = true

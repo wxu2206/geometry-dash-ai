@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import os
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +16,8 @@ from geometry_dash_ai.capture import (
     PipeWirePortalFrameSource,
 )
 from geometry_dash_ai.capture.source import FrameSource
+from geometry_dash_ai.config.persistence import save_local_config
+from geometry_dash_ai.config.settings import ConfigError, load_config
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -78,7 +80,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         sampled_color = sample_player_color(frame.image, tuple(args.sample_player))
         print(f"sampled cube RGB={sampled_color}; verify it in the observe-only preview")
     if args.write_local:
-        _write_local(selected_region, args.target_fps, args.backend, sampled_color)
+        try:
+            _write_local(selected_region, args.target_fps, args.backend, sampled_color)
+        except (ConfigError, OSError) as exc:
+            print(f"could not save local calibration: {exc}")
+            return 2
         print("wrote validated capture settings to config/local.toml")
     return 0
 
@@ -117,42 +123,14 @@ def _write_local(
     cube_color: tuple[int, int, int] | None,
 ) -> None:
     root = Path.cwd().resolve()
-    candidate = root / "config" / "local.toml"
-    if candidate.is_symlink() or candidate.parent.is_symlink():
-        raise ValueError("refusing to write through a calibration symlink")
-    destination = candidate.resolve()
-    if root not in destination.parents:
-        raise ValueError("refusing to write calibration outside config/local.toml")
-    content = (
-        "[capture]\n"
-        f"left = {region.left}\n"
-        f"top = {region.top}\n"
-        f"width = {region.width}\n"
-        f"height = {region.height}\n"
-        f"target_fps = {target_fps}\n"
-        f"backend = \"{backend}\"\n"
+    config_dir = root / "config"
+    config = load_config(config_dir / "default.toml", config_dir / "local.toml")
+    capture = replace(
+        config.capture, left=region.left, top=region.top, width=region.width, height=region.height,
+        target_fps=target_fps, backend=backend, monitor=region.monitor,
     )
-    if cube_color is not None:
-        content += (
-            "\n[vision]\n"
-            f"cube_color = [{cube_color[0]}, {cube_color[1]}, {cube_color[2]}]\n"
-        )
-    payload = content.encode("utf-8")
-    descriptor = os.open(
-        destination,
-        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
-        0o600,
-    )
-    try:
-        remaining = memoryview(payload)
-        while remaining:
-            written = os.write(descriptor, remaining)
-            if written <= 0:
-                raise OSError("calibration configuration write did not complete")
-            remaining = remaining[written:]
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+    vision = config.vision if cube_color is None else replace(config.vision, cube_color=cube_color)
+    save_local_config(root, replace(config, capture=capture, vision=vision))
 
 
 if __name__ == "__main__":

@@ -21,23 +21,17 @@ class ShadowTelemetryWriter:
         if not 1_024 <= maximum_bytes <= MAX_SHADOW_TELEMETRY_BYTES:
             raise ValueError("shadow telemetry storage bound is invalid")
         root = Path.cwd().resolve()
-        runs = (root / "data" / "runs").resolve()
-        if requested.is_absolute():
+        runs = root / "data" / "runs"
+        if requested.is_absolute() or ".." in requested.parts:
             raise ValueError("shadow telemetry path must be relative to data/runs")
-        destination = (runs / requested).resolve()
-        if runs not in destination.parents or destination == runs:
-            raise ValueError("shadow telemetry must remain under data/runs")
+        destination = runs / requested
         if destination.suffix not in {".jsonl", ".gz"}:
             raise ValueError("shadow telemetry must use a .jsonl or .gz suffix")
-        if (
-            any(part.is_symlink() for part in (runs, *destination.parents))
-            or destination.is_symlink()
-        ):
-            raise ValueError("refusing to write shadow telemetry through a symlink")
+        if destination == runs / "history.jsonl":
+            raise ValueError("shadow telemetry must use a separate file from run history")
         self.path = destination
-        self._maximum_bytes = maximum_bytes
         self._truncated = False
-        self._writer = JsonlTelemetryWriter(destination)
+        self._writer = JsonlTelemetryWriter(destination, maximum_bytes=maximum_bytes)
 
     @property
     def truncated(self) -> bool:
@@ -51,10 +45,7 @@ class ShadowTelemetryWriter:
     def write(self, event: TelemetryEvent) -> None:
         if self._truncated:
             return
-        if self.path.exists() and self.path.stat().st_size >= self._maximum_bytes:
-            self._truncated = True
-            return
-        self._writer.write(event)
+        self._truncated = not self._writer.write(event)
 
     def __exit__(self, *args: object) -> None:
         self._writer.__exit__(None, None, None)

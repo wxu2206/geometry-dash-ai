@@ -85,7 +85,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"{check.level.value:<4} {check.name}: {check.detail}")
         return 1 if any(check.level.value == "FAIL" for check in checks) else 0
     if args.command == "stop":
-        LocalRuntimeFiles().request_stop()
+        try:
+            LocalRuntimeFiles().request_stop()
+        except (OSError, RuntimeError) as exc:
+            print(f"Emergency Stop request failed: {exc}", file=sys.stderr)
+            return 2
         print("Emergency Stop requested for the local Geometry Dash AI application.")
         return 0
     if args.command == "demo":
@@ -109,7 +113,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         local = root / "config" / "local.toml"
-        config = load_config(root / "config" / "default.toml", local if local.exists() else None)
+        config = load_config(root / "config" / "default.toml", local)
         configure_logging(config.logging.level)
         application = AlphaLocalWebApplication(config, root)
         application.run()

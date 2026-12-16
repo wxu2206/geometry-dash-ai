@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from dataclasses import asdict, dataclass
-from math import isfinite
 from pathlib import Path
 
-from geometry_dash_ai.safe_io import atomic_owner_write
+from geometry_dash_ai.safe_io import (
+    FileTooLarge,
+    atomic_owner_write,
+    open_local_directory,
+    read_bounded_file,
+    require_regular_local_file,
+)
 
 MAX_HISTORY_BYTES = 5 * 1024 * 1024
 MAX_LOADED_RUNS = 500
+MAX_SUMMARY_BYTES = 8_192
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,17 +33,31 @@ class RunSummary:
     calibration_revision: int
 
     def __post_init__(self) -> None:
-        if not 1 <= self.attempt <= 1_000_000:
+        if type(self.attempt) is not int or not 1 <= self.attempt <= 1_000_000:
             raise ValueError("run attempt is outside bounds")
-        if self.started_ns < 0 or self.ended_ns < self.started_ns:
+        if (
+            type(self.started_ns) is not int
+            or type(self.ended_ns) is not int
+            or not 0 <= self.started_ns <= self.ended_ns
+        ):
             raise ValueError("run timestamps are invalid")
-        if self.outcome not in {"dead", "complete", "stopped"}:
+        if self.outcome not in ("dead", "complete", "stopped"):
             raise ValueError("run outcome is invalid")
-        if self.mode not in {"cube", "ship", "unknown"}:
+        if self.mode not in ("cube", "ship", "unknown"):
             raise ValueError("run mode is invalid")
-        if not isfinite(self.prediction_confidence) or not 0.0 <= self.prediction_confidence <= 1.0:
+        if self.estimated_death_cause is not None and not isinstance(
+            self.estimated_death_cause, str,
+        ):
+            raise ValueError("death cause is invalid")
+        if (
+            type(self.prediction_confidence) not in (int, float)
+            or not 0.0 <= self.prediction_confidence <= 1.0
+        ):
             raise ValueError("prediction confidence is invalid")
-        if not 0 <= self.calibration_revision <= 1_000_000:
+        if (
+            type(self.calibration_revision) is not int
+            or not 0 <= self.calibration_revision <= 1_000_000
+        ):
             raise ValueError("calibration revision is invalid")
 
 
@@ -51,57 +72,60 @@ class RunHistoryStore:
         lexical_runs = data / "runs"
         if data.is_symlink() or lexical_runs.is_symlink():
             raise ValueError("run history directory is unsafe")
-        runs = lexical_runs.resolve()
-        self.path = runs / "history.jsonl"
-        if root not in runs.parents or runs.is_symlink() or self.path.is_symlink():
+        self.path = lexical_runs / "history.jsonl"
+        if self.path.is_symlink():
             raise ValueError("run history path is unsafe")
         self._maximum_bytes = maximum_bytes
 
     def append(self, summary: RunSummary) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        if self.path.is_symlink() or self.path.parent.is_symlink():
-            raise ValueError("refusing run history through a symlink")
         line = json.dumps(asdict(summary), separators=(",", ":"), sort_keys=True).encode() + b"\n"
-        if len(line) > 8_192:
+        if len(line) > min(MAX_SUMMARY_BYTES, self._maximum_bytes):
             raise ValueError("run summary is unexpectedly large")
-        if self.path.exists() and self.path.stat().st_size + len(line) > self._maximum_bytes:
-            self._compact()
-        descriptor = os.open(
-            self.path,
-            os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
-            0o600,
-        )
-        try:
-            remaining = memoryview(line)
-            while remaining:
-                written = os.write(descriptor, remaining)
-                if written <= 0:
-                    raise OSError("run history write did not complete")
-                remaining = remaining[written:]
-        finally:
-            os.close(descriptor)
+        with open_local_directory(self.path.parent, create=True) as parent:
+            # Serialize the entire read-modify-replace sequence across processes.
+            fcntl.flock(parent, fcntl.LOCK_EX)
+            name = Path(self.path.name)
+            try:
+                existing = read_bounded_file(name, self._maximum_bytes, directory_fd=parent)
+            except FileNotFoundError:
+                existing = b""
+            if existing and not existing.endswith(b"\n"):
+                existing += b"\n"
+            if len(existing) + len(line) > self._maximum_bytes:
+                retention = min(self._maximum_bytes // 2, self._maximum_bytes - len(line))
+                start = len(existing) - retention
+                if start and existing[start - 1 : start] != b"\n":
+                    start = existing.index(b"\n", start) + 1
+                existing = existing[start:]
+            atomic_owner_write(name, existing + line, directory_fd=parent)
 
     def recent(self, limit: int = 100) -> tuple[RunSummary, ...]:
         if not 1 <= limit <= MAX_LOADED_RUNS:
             raise ValueError("run history read limit is invalid")
-        if not self.path.exists():
+        try:
+            data = read_bounded_file(self.path, self._maximum_bytes, nofollow_parents=True)
+        except FileNotFoundError:
             return ()
-        data = self.path.read_bytes()
-        if len(data) > self._maximum_bytes:
-            raise ValueError("run history exceeds its storage bound")
+        except FileTooLarge as exc:
+            raise ValueError("run history exceeds its storage bound") from exc
         summaries: list[RunSummary] = []
-        for raw in data.splitlines()[-limit:]:
+        for raw in data.removesuffix(b"\n").rsplit(b"\n", limit)[-limit:]:
+            if len(raw) > MAX_SUMMARY_BYTES:
+                continue
             try:
                 decoded = json.loads(raw)
-                if not isinstance(decoded, dict):
-                    continue
-                summaries.append(RunSummary(**decoded))
-            except (TypeError, ValueError, json.JSONDecodeError):
+                if isinstance(decoded, dict):
+                    summaries.append(RunSummary(**decoded))
+            except (TypeError, ValueError, RecursionError):
                 continue
         return tuple(summaries)
 
-    def _compact(self) -> None:
-        keep = self.path.read_bytes()[-(self._maximum_bytes // 2) :]
-        first_newline = keep.find(b"\n")
-        keep = b"" if first_newline < 0 else keep[first_newline + 1 :]
-        atomic_owner_write(self.path, keep)
+    def clear(self) -> None:
+        """Remove saved history, serializing with a concurrent append."""
+        try:
+            with open_local_directory(self.path.parent) as parent:
+                fcntl.flock(parent, fcntl.LOCK_EX)
+                require_regular_local_file(self.path.name, parent)
+                os.unlink(self.path.name, dir_fd=parent)
+        except FileNotFoundError:
+            return

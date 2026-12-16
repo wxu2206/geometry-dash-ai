@@ -22,10 +22,13 @@ from geometry_dash_ai.portal_transport import (
     validate_object_path,
 )
 
+_PORTAL_OWNER = ":1.44"
+
 
 def _return(body: list[object], unix_fds: list[int] | None = None) -> Message:
     return Message(
         message_type=MessageType.METHOD_RETURN,
+        sender=_PORTAL_OWNER,
         reply_serial=1,
         body=body,
         unix_fds=unix_fds or [],
@@ -45,8 +48,6 @@ class _FakeBus:
     async def call(self, message: Message) -> Message:
         self.calls.append(message)
         if message.member in {"AddMatch", "RemoveMatch", "Ping", "Close", "NotifyKeyboardKeysym"}:
-            if message.member == "AddMatch":
-                asyncio.get_running_loop().call_soon(self._emit_response)
             return _return([])
         if message.member == "OpenPipeWireRemote":
             return _return([0], [self._fd_read])
@@ -70,6 +71,8 @@ class _FakeBus:
                 }
             else:
                 self._pending_results = {}
+            self._emit_response(code=2, sender=":1.91")
+            self._emit_response()
             return _return([self._pending_path])
         raise AssertionError(f"unexpected portal member {message.member}")
 
@@ -83,16 +86,16 @@ class _FakeBus:
         del args
         raise AssertionError("full XML introspection must not be called")
 
-    def _emit_response(self) -> None:
+    def _emit_response(self, *, code: int | None = None, sender: str = _PORTAL_OWNER) -> None:
         assert self._pending_path is not None
         message = Message(
             message_type=MessageType.SIGNAL,
-            sender=PORTAL_BUS,
+            sender=sender,
             path=self._pending_path,
             interface=REQUEST_INTERFACE,
             member="Response",
             signature="ua{sv}",
-            body=[self._pending_code, self._pending_results],
+            body=[self._pending_code if code is None else code, self._pending_results],
         )
         for handler in tuple(self.handlers):
             handler(message)
@@ -180,11 +183,34 @@ class PortalTransportTests(unittest.TestCase):
             )
             self.assertEqual(relevant[1].body[0], "/org/freedesktop/portal/desktop/session/test")
             self.assertEqual(relevant[2].body[1], "")
+            self.assertEqual(bus.calls[0].member, "AddMatch")
             self.assertEqual(bus.handlers, [])
             os.fstat(remote_fd)
         finally:
             os.close(remote_fd)
             bus.close_fds()
+
+    def test_pipewire_rejects_malformed_handles_and_closes_received_descriptors(self) -> None:
+        class InvalidPipeWireReply(_FakeBus):
+            async def call(self, message: Message) -> Message:
+                assert message.member == "OpenPipeWireRemote"
+                return _return([2], [self._fd_read, self._fd_write])
+
+        async def exercise() -> None:
+            bus = InvalidPipeWireReply()
+            transport = PortalTransport(bus, asyncio.get_running_loop(), 1.0)
+            try:
+                with self.assertRaisesRegex(PortalTransportError, "FD was missing"):
+                    await transport.open_pipewire_remote(
+                        "/org/freedesktop/portal/desktop/session/test"
+                    )
+                for descriptor in (bus._fd_read, bus._fd_write):
+                    with self.assertRaises(OSError):
+                        os.fstat(descriptor)
+            finally:
+                bus.close_fds()
+
+        asyncio.run(exercise())
 
     def test_remote_messages_are_keyboard_only_and_never_introspect(self) -> None:
         async def exercise() -> _FakeBus:

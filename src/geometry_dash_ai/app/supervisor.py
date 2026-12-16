@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from time import monotonic_ns
@@ -14,10 +15,20 @@ from geometry_dash_ai.app.models import (
 )
 from geometry_dash_ai.app.state import ApplicationStateMachine, AppState
 from geometry_dash_ai.control.backend import ActionBackend
-from geometry_dash_ai.control.guarded import ControlLimits, GuardedActionController
+from geometry_dash_ai.control.guarded import (
+    ControlLimits,
+    ControlSafetyError,
+    GuardedActionController,
+)
 from geometry_dash_ai.learning import PhysicsCalibration
 from geometry_dash_ai.physics import CubePhysicsParameters
-from geometry_dash_ai.physics.ship import ShipPhysicsParameters, ShipState
+from geometry_dash_ai.physics.ship import (
+    MAX_SHIP_PENDING_EDGES,
+    ShipInputEdge,
+    ShipInputState,
+    ShipPhysicsParameters,
+    ShipState,
+)
 from geometry_dash_ai.planning import CubePlannerConfig
 from geometry_dash_ai.planning.ship import ShipDecision, plan_ship_action
 from geometry_dash_ai.telemetry import RunHistoryStore, RunSummary
@@ -43,6 +54,67 @@ class SupervisorLimits:
             raise ValueError("retry cooldown is invalid")
 
 
+@dataclass(frozen=True, slots=True)
+class _ShipCommand:
+    dispatched_ns: int
+    notified_ns: int
+    held: bool
+
+
+class _ShipInputTimeline:
+    """Reconstruct modeled input at a capture timestamp within one ship segment."""
+
+    def __init__(self, latency_seconds: float, *, settled_ns: int = 0) -> None:
+        self.latency_ns = int(latency_seconds * 1_000_000_000)
+        self.settled_ns = settled_ns
+        self._pending: deque[_ShipCommand] = deque()
+        self._effective_held = False
+        self._last_command: _ShipCommand | None = None
+        self._last_frame_ns: int | None = None
+
+    @property
+    def commanded_held(self) -> bool:
+        return self._pending[-1].held if self._pending else self._effective_held
+
+    def observe(self, frame_ns: int, controller_held: bool) -> ShipInputState | None:
+        if (
+            frame_ns < self.settled_ns
+            or (self._last_command is not None and frame_ns < self._last_command.notified_ns)
+            or (self._last_frame_ns is not None and frame_ns <= self._last_frame_ns)
+            or controller_held is not self.commanded_held
+        ):
+            return None
+        self._last_frame_ns = frame_ns
+        while self._pending and self._pending[0].dispatched_ns + self.latency_ns <= frame_ns:
+            self._effective_held = self._pending.popleft().held
+        return ShipInputState(
+            self._effective_held,
+            self.commanded_held,
+            tuple(
+                ShipInputEdge(
+                    (command.dispatched_ns + self.latency_ns - frame_ns) / 1e9, command.held,
+                )
+                for command in self._pending
+            ),
+        )
+
+    def record(self, dispatched_ns: int, notified_ns: int, held: bool) -> None:
+        if dispatched_ns > notified_ns or (
+            self._last_command is not None and dispatched_ns < self._last_command.notified_ns
+        ):
+            raise RuntimeError("ship input timing moved backwards")
+        if held is self.commanded_held:
+            raise RuntimeError("ship input edge disagrees with the guarded controller")
+        command = _ShipCommand(dispatched_ns, notified_ns, held)
+        if self._pending and dispatched_ns == self._pending[-1].dispatched_ns:
+            self._pending.pop()
+        else:
+            if len(self._pending) >= MAX_SHIP_PENDING_EDGES:
+                raise RuntimeError("ship pending input exceeds bounds")
+            self._pending.append(command)
+        self._last_command = command
+
+
 class RuntimeSupervisor:
     """Own lifecycle, readiness, planning, action scheduling, and cleanup."""
 
@@ -56,6 +128,7 @@ class RuntimeSupervisor:
         cube_physics: CubePhysicsParameters | None = None,
         cube_planner: CubePlannerConfig | None = None,
         action_latency_seconds: float = 0.04,
+        ship_response_latency_seconds: float = 0.0,
         planning_clock_ns: Callable[[], int] | None = None,
     ) -> None:
         self.state = ApplicationStateMachine()
@@ -72,6 +145,10 @@ class RuntimeSupervisor:
         if not 0.0 <= action_latency_seconds <= 0.5:
             raise ValueError("action latency is outside bounds")
         self._action_latency_seconds = action_latency_seconds
+        self._ship_physics = ShipPhysicsParameters(
+            response_latency_seconds=ship_response_latency_seconds,
+        )
+        self._ship_input = _ShipInputTimeline(ship_response_latency_seconds)
         self._planning_clock_ns = planning_clock_ns or monotonic_ns
         self._run_observer = VisualRunStateObserver()
         self._attempt = 0
@@ -126,8 +203,8 @@ class RuntimeSupervisor:
             raise RuntimeError("Shadow mode and keyboard permission are required before arming")
         if not readiness.ready:
             raise RuntimeError(f"live readiness failed: {', '.join(readiness.failures)}")
-        self.state.transition(AppState.CONTROL_PERMISSION, "arming requested")
         self._controller.arm(now_ns)
+        self.state.transition(AppState.CONTROL_PERMISSION, "arming requested")
         self.state.transition(AppState.ARMED, "live AI armed; waiting for explicit start")
 
     def readiness(self, snapshot: PerceptionSnapshot, now_ns: int) -> Readiness:
@@ -146,7 +223,7 @@ class RuntimeSupervisor:
     def start(self, now_ns: int) -> None:
         if self.state.state is not AppState.ARMED or self._controller is None:
             raise RuntimeError("live AI is not armed")
-        self._controller.start(now_ns)
+        self._start_armed_controller(now_ns)
         self._attempt += 1
         self._attempt_started_ns = now_ns
         self.state.transition(AppState.RUNNING, "explicit live AI start")
@@ -158,7 +235,11 @@ class RuntimeSupervisor:
         *,
         completion_visual_cue: bool = False,
     ) -> tuple[Readiness, RunObservation]:
-        now = self._clock_ns() if now_ns is None else now_ns
+        try:
+            now = self._clock_ns() if now_ns is None else now_ns
+        except Exception as exc:
+            self._fail_closed(f"controller clock error: {exc}")
+            raise
         controller_healthy = (
             self._controller is not None and self._controller.running
             and self._controller.permission_healthy
@@ -176,6 +257,7 @@ class RuntimeSupervisor:
             assert self._controller is not None
             self._controller.heartbeat(now)
             if run.phase is RunPhase.ACTIVE:
+                self._release_for_ship_timing(now, recovery=True)
                 self._attempt += 1
                 self._attempt_started_ns = now
                 self._retry_started_ns = None
@@ -192,11 +274,13 @@ class RuntimeSupervisor:
             return readiness, run
         assert self._controller is not None
         if run.phase is RunPhase.COMPLETE:
+            self._clear_ship_input()
             self._controller.disarm()
             self._record_run(snapshot, now, "complete", None)
             self.state.transition(AppState.COMPLETED, "visual completion confirmed")
             return readiness, run
         if run.phase is RunPhase.DEAD:
+            self._clear_ship_input()
             self._controller.pause()
             self._last_death_ns = now
             self._record_run(
@@ -213,12 +297,12 @@ class RuntimeSupervisor:
         try:
             if not has_fresh_mode_evidence(snapshot):
                 # A portal can change the raw mode before the tracker settles.
-                self._controller.set_held(False, now, now)
+                self._release_for_ship_timing(now, recovery=True)
+                self._last_mode = PlayerMode.UNKNOWN
                 self._predicted_action = "WAIT FOR CURRENT PLAYER MODE"
                 self._risk = "unknown"
                 return replace(readiness, mode=False), run
-            self._plan_and_dispatch(snapshot, now)
-            self._controller.heartbeat(now)
+            self._controller.heartbeat(self._plan_and_dispatch(snapshot, now))
         except Exception as exc:
             self._fail_closed(f"controller/planner error: {exc}")
         return readiness, run
@@ -295,6 +379,8 @@ class RuntimeSupervisor:
             self.limits.retry_cooldown_seconds * 1_000_000_000.0
         ):
             raise RuntimeError("retry cooldown has not elapsed")
+        if not self._controller.permission_healthy:
+            raise RuntimeError("retry requires healthy keyboard permission")
         self.state.transition(AppState.RETRYING, "visual reset action requested")
         self._run_observer.reset_for_retry()
         self._controller.start(now_ns)
@@ -305,6 +391,8 @@ class RuntimeSupervisor:
     def maybe_retry(self, now_ns: int) -> bool:
         """Retry only after visual death, cooldown, and within the attempt limit."""
         if self.state.state is not AppState.DEAD or self._last_death_ns is None:
+            return False
+        if self._controller is None or not self._controller.permission_healthy:
             return False
         if self._attempt >= self.limits.maximum_attempts:
             assert self._controller is not None
@@ -320,22 +408,43 @@ class RuntimeSupervisor:
 
     def pause(self, reason: str = "user paused live AI") -> None:
         if self._controller is not None:
+            was_running = self._controller.running
+            self._clear_ship_input(self._ship_input.settled_ns)
             self._controller.pause()
+            if was_running:
+                self._clear_ship_input(self._clock_ns() + self._ship_input.latency_ns)
         if self.state.state is AppState.RUNNING:
             self.state.transition(AppState.PAUSED, reason)
 
     def resume(self, now_ns: int) -> None:
         if self.state.state is not AppState.PAUSED or self._controller is None:
             raise RuntimeError("live AI is not paused")
-        self._controller.start(now_ns)
+        self._start_armed_controller(now_ns)
         self.state.transition(AppState.RUNNING, "user resumed live AI")
 
+    def _start_armed_controller(self, now_ns: int) -> None:
+        assert self._controller is not None
+        try:
+            self._controller.start(now_ns)
+        except ControlSafetyError as exc:
+            if not self._controller.armed:
+                self._clear_ship_input()
+                target = (
+                    AppState.SHADOW if self._controller.permission_healthy else AppState.DEGRADED
+                )
+                self.state.transition(target, str(exc))
+            raise
+
     def emergency_stop(self) -> None:
-        if self._controller is not None:
-            self._controller.close()
-        self.state.stop("EMERGENCY STOP")
+        self._clear_ship_input()
+        try:
+            if self._controller is not None:
+                self._controller.close()
+        finally:
+            self.state.stop("EMERGENCY STOP")
 
     def degrade(self, reason: str) -> None:
+        self._clear_ship_input()
         if self._controller is not None:
             self._controller.fail_closed()
         current = self.state.state
@@ -352,9 +461,12 @@ class RuntimeSupervisor:
         self._last_error = reason
 
     def close(self) -> None:
-        if self._controller is not None:
-            self._controller.close()
-        self.state.stop("application shutdown")
+        self._clear_ship_input()
+        try:
+            if self._controller is not None:
+                self._controller.close()
+        finally:
+            self.state.stop("application shutdown")
 
     def check_control_deadlines(self, now_ns: int) -> None:
         """Release expired input even when no new observation can be processed."""
@@ -399,18 +511,26 @@ class RuntimeSupervisor:
             last_error=self._last_error,
         )
 
-    def _plan_and_dispatch(self, snapshot: PerceptionSnapshot, now_ns: int) -> None:
+    def _plan_and_dispatch(self, snapshot: PerceptionSnapshot, now_ns: int) -> int:
         assert self._controller is not None
-        if self._last_mode is not snapshot.tracked_player.mode:
-            self._controller.set_held(False, now_ns, now_ns + 1)
-            self._last_mode = snapshot.tracked_player.mode
-        deadline = snapshot.frame.timestamp_ns + int(
-            self.limits.decision_maximum_age_ms * 1_000_000.0
-        )
+        mode = snapshot.tracked_player.mode
+        if self._last_mode is not mode:
+            self._release_for_ship_timing(
+                now_ns,
+                recovery=self._controller.held or (
+                    bool(self._ship_input.latency_ns) and self._last_mode is not PlayerMode.UNKNOWN
+                ),
+            )
+            self._last_mode = mode
+        frame_ns = snapshot.frame.timestamp_ns
+        age_limit_ns = int(self.limits.decision_maximum_age_ms * 1_000_000.0)
+        deadline = frame_ns + age_limit_ns
         started = self._clock_ns()
+        if not frame_ns <= started <= deadline:
+            raise RuntimeError("planner missed its real-time deadline")
         should_tap = False
         desired_hold: bool | None = None
-        if snapshot.tracked_player.mode is PlayerMode.CUBE:
+        if mode is PlayerMode.CUBE:
             cube_decision = preview_cube_plan(
                 snapshot,
                 self._cube_physics,
@@ -448,8 +568,20 @@ class RuntimeSupervisor:
                     if cube_decision.jump_delay_frames is None
                     else f"JUMP +{cube_decision.jump_delay_frames} frames"
                 )
-        elif snapshot.tracked_player.mode is PlayerMode.SHIP:
-            ship_decision = self._ship_decision(snapshot)
+        elif mode is PlayerMode.SHIP:
+            controls = self._ship_input.observe(frame_ns, self._controller.held)
+            if controls is None:
+                self._ship_shadow = None
+                self._cube_shadow = None
+                self._planner_confidence = 0.0
+                self._predicted_action = "WAIT FOR FRESH SHIP INPUT TIMING"
+                self._risk = "unknown"
+                return self._release_for_ship_timing(
+                    started, recovery=frame_ns >= self._ship_input.settled_ns,
+                )
+            ship_decision = self._ship_decision(
+                snapshot, input_state=controls, command_start_seconds=(started - frame_ns) / 1e9,
+            )
             self._ship_shadow = ship_decision
             self._cube_shadow = None
             desired_hold = ship_decision.hold
@@ -459,15 +591,42 @@ class RuntimeSupervisor:
         else:
             raise RuntimeError("unknown game mode")
         finished = self._update_planner_rate(started)
-        if (
-            finished - started > int(self.limits.decision_maximum_age_ms * 1_000_000.0)
-            or finished > deadline
-        ):
+        if finished - started > age_limit_ns or finished > deadline:
             raise RuntimeError("planner missed its real-time deadline")
         if should_tap:
-            self._controller.tap(finished, deadline)
+            self._controller.tap(finished, deadline, clock_ns=self._clock_ns)
         elif desired_hold is not None:
-            self._controller.set_held(desired_hold, finished, deadline)
+            return self._dispatch_ship_command(desired_hold, finished, deadline)
+        return finished
+
+    def _dispatch_ship_command(self, held: bool, decision_ns: int, deadline_ns: int) -> int:
+        assert self._controller is not None
+        receipt = self._controller.set_held(held, decision_ns, deadline_ns, clock_ns=self._clock_ns)
+        if receipt is None:
+            return decision_ns
+        if receipt.acknowledged_ns > deadline_ns:
+            raise RuntimeError("ship input notification exceeded the decision deadline")
+        # A successful backend notification is a receipt. The estimated effect
+        # comes from dispatch time plus the configured response delay.
+        self._ship_input.record(receipt.dispatch_ns, receipt.acknowledged_ns, held)
+        return receipt.acknowledged_ns
+
+    def _release_for_ship_timing(self, now_ns: int, *, recovery: bool) -> int:
+        assert self._controller is not None
+        self._controller.set_held(False, now_ns, now_ns)
+        if not recovery:
+            return now_ns
+        released_ns = self._clock_ns()
+        if released_ns < now_ns:
+            raise RuntimeError("ship release clock moved backwards")
+        settled_ns = max(self._ship_input.settled_ns, released_ns + self._ship_input.latency_ns)
+        self._clear_ship_input(settled_ns)
+        return released_ns
+
+    def _clear_ship_input(self, settled_ns: int = 0) -> None:
+        self._ship_input = _ShipInputTimeline(
+            self._ship_physics.response_latency_seconds, settled_ns=settled_ns,
+        )
 
     def _update_planner_rate(self, started_ns: int) -> int:
         finished = self._clock_ns()
@@ -484,7 +643,10 @@ class RuntimeSupervisor:
             raise RuntimeError("planner clock returned an invalid timestamp")
         return value
 
-    def _ship_decision(self, snapshot: PerceptionSnapshot) -> ShipDecision:
+    def _ship_decision(
+        self, snapshot: PerceptionSnapshot, *, input_state: ShipInputState | None = None,
+        command_start_seconds: float = 0.0,
+    ) -> ShipDecision:
         player = snapshot.tracked_player
         if player.bounds is None or snapshot.local_geometry is None:
             raise RuntimeError("ship planner lacks player or geometry")
@@ -495,13 +657,17 @@ class RuntimeSupervisor:
             -player.vy,
             player.bounds.width,
             player.bounds.height,
-            self._controller.held if self._controller is not None else False,
+            input_state is not None and input_state.effective_held,
             player.confidence,
         )
-        return plan_ship_action(state, snapshot.local_geometry, ShipPhysicsParameters())
+        return plan_ship_action(
+            state, snapshot.local_geometry, self._ship_physics, input_state=input_state,
+            command_start_seconds=command_start_seconds,
+        )
 
     def _fail_closed(self, reason: str) -> None:
         self._last_error = reason
+        self._clear_ship_input()
         if self._controller is not None:
             self._controller.fail_closed()
         if self.state.state is AppState.RUNNING:

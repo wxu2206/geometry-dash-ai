@@ -9,6 +9,7 @@ from time import monotonic_ns
 
 from geometry_dash_ai.physics.geometry import LocalGeometry, require_finite
 from geometry_dash_ai.physics.ship import (
+    MAX_SHIP_COMMAND_START_SECONDS,
     MAX_SHIP_STEPS,
     ShipInputState,
     ShipPhysicsParameters,
@@ -149,8 +150,9 @@ def plan_ship_action(
     config: ShipPlannerConfig | None = None,
     *,
     input_state: ShipInputState | None = None,
+    command_start_seconds: float = 0.0,
 ) -> ShipDecision:
-    """Evaluate a bounded binary action family and execute only its first segment."""
+    """Rank bounded action sequences whose first command starts after the observation offset."""
     if not isinstance(state, ShipState):
         raise ValueError("ship state is invalid")
     if not isinstance(geometry, LocalGeometry):
@@ -161,6 +163,9 @@ def plan_ship_action(
         raise ValueError("ship planner config is invalid")
     if input_state is not None and not isinstance(input_state, ShipInputState):
         raise ValueError("ship input history is invalid")
+    require_finite("ship command start time", command_start_seconds)
+    if not 0.0 <= command_start_seconds <= MAX_SHIP_COMMAND_START_SECONDS:
+        raise ValueError("ship command start time is outside bounds")
     started = monotonic_ns()
     physics = parameters or ShipPhysicsParameters()
     planner = config or ShipPlannerConfig()
@@ -171,7 +176,9 @@ def plan_ship_action(
         12.0, state.height * 0.25,
     )
     nominal_steps = planner.segments * planner.segment_steps
-    response_steps = ceil(physics.response_latency_seconds / physics.time_step - 1e-9)
+    response_steps = ceil(
+        (command_start_seconds + physics.response_latency_seconds) / physics.time_step - 1e-9
+    )
     # Retain enough time for delayed commands where the configured and hard
     # limits permit it. The nominal schedule remains unchanged for zero delay.
     horizon_limit = floor(physics.horizon_seconds / physics.time_step + 1e-9)
@@ -181,7 +188,7 @@ def plan_ship_action(
     evaluated = tuple(
         _candidate(
             state, geometry, physics, planner, sequence, target_y, controls,
-            horizon_steps - nominal_steps, clearance_reserve,
+            horizon_steps - nominal_steps, clearance_reserve, command_start_seconds,
         )
         for sequence in sequences
     )
@@ -260,10 +267,11 @@ def _candidate(
     controls: ShipInputState,
     tail_steps: int,
     clearance_reserve: float,
+    command_start_seconds: float,
 ) -> ShipCandidate:
     trajectory = simulate_ship_trajectory(
         state, geometry, physics, actions, config.segment_steps,
-        input_state=controls, tail_steps=tail_steps,
+        input_state=controls, tail_steps=tail_steps, command_start_seconds=command_start_seconds,
     )
     switches = sum(
         first != second

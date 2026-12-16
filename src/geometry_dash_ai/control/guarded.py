@@ -3,13 +3,42 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import wraps
+from threading import Event, RLock
+from typing import Concatenate, ParamSpec, TypeVar
 
 from geometry_dash_ai.control.backend import ActionBackend, ControlUnavailable
+
+_Parameters = ParamSpec("_Parameters")
+_Result = TypeVar("_Result")
+
+
+def _serialized(
+    operation: Callable[Concatenate[GuardedActionController, _Parameters], _Result],
+) -> Callable[Concatenate[GuardedActionController, _Parameters], _Result]:
+    @wraps(operation)
+    def invoke(
+        controller: GuardedActionController, /,
+        *args: _Parameters.args, **kwargs: _Parameters.kwargs,
+    ) -> _Result:
+        with controller._lock:
+            return operation(controller, *args, **kwargs)
+
+    return invoke
 
 
 class ControlSafetyError(ControlUnavailable):
     """A request violated the live-control safety envelope."""
+
+
+@dataclass(frozen=True, slots=True)
+class ActionReceipt:
+    """Monotonic bounds for a completed backend call."""
+
+    dispatch_ns: int
+    acknowledged_ns: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +67,9 @@ class GuardedActionController:
     """Own the only path from a planner decision to the action backend."""
 
     def __init__(self, backend: ActionBackend, limits: ControlLimits | None = None) -> None:
+        # The watchdog must be able to revoke input while planning is stalled.
+        self._lock = RLock()
+        self._closing = Event()
         self._backend = backend
         self._limits = limits or ControlLimits()
         self._armed_at_ns: int | None = None
@@ -51,21 +83,29 @@ class GuardedActionController:
         self._closed = False
 
     @property
+    @_serialized
     def armed(self) -> bool:
         return self._armed_at_ns is not None
 
     @property
+    @_serialized
     def running(self) -> bool:
         return self._running_at_ns is not None
 
     @property
+    @_serialized
     def held(self) -> bool:
         return self._pressed_at_ns is not None
 
     @property
+    @_serialized
     def permission_healthy(self) -> bool:
-        return self._backend.permission_granted and self._backend.healthy and not self._closed
+        return (
+            self._backend.permission_granted and self._backend.healthy
+            and not self._closing.is_set() and not self._closed
+        )
 
+    @_serialized
     def arm(self, now_ns: int) -> None:
         self._require_time(now_ns)
         if self._closed or not self._backend.permission_granted or not self._backend.healthy:
@@ -73,6 +113,7 @@ class GuardedActionController:
         self._armed_at_ns = now_ns
         self._has_started = False
 
+    @_serialized
     def start(self, now_ns: int) -> None:
         self._require_time(now_ns)
         if self._armed_at_ns is None:
@@ -94,13 +135,17 @@ class GuardedActionController:
         self._has_started = True
         self._heartbeat_ns = now_ns
 
+    @_serialized
     def heartbeat(self, now_ns: int) -> None:
         self.tick(now_ns)
         if self.running:
             self._heartbeat_ns = now_ns
 
-    def tap(self, now_ns: int, decision_deadline_ns: int) -> None:
-        self._validate_dispatch(now_ns, decision_deadline_ns)
+    @_serialized
+    def tap(
+        self, now_ns: int, decision_deadline_ns: int, *, clock_ns: Callable[[], int] | None = None,
+    ) -> None:
+        now_ns = self._validate_dispatch(now_ns, decision_deadline_ns, clock_ns)
         if self.held:
             return
         self._rate_limit(now_ns)
@@ -112,10 +157,14 @@ class GuardedActionController:
         self._pressed_at_ns = now_ns
         self._release_due_ns = now_ns + int(self._limits.tap_duration_ms * 1_000_000.0)
 
-    def set_held(self, held: bool, now_ns: int, decision_deadline_ns: int) -> None:
-        self._validate_dispatch(now_ns, decision_deadline_ns)
+    @_serialized
+    def set_held(
+        self, held: bool, now_ns: int, decision_deadline_ns: int, *,
+        clock_ns: Callable[[], int] | None = None,
+    ) -> ActionReceipt | None:
+        now_ns = self._validate_dispatch(now_ns, decision_deadline_ns, clock_ns)
         if held == self.held:
-            return
+            return None
         self._rate_limit(now_ns)
         try:
             if held:
@@ -124,10 +173,16 @@ class GuardedActionController:
                 self._release_due_ns = None
             else:
                 self._release()
+            acknowledged = now_ns if clock_ns is None else clock_ns()
+            self._require_time(acknowledged)
+            if acknowledged < now_ns:
+                raise ControlSafetyError("keyboard acknowledgement clock moved backwards")
         except Exception:
             self.fail_closed()
             raise
+        return ActionReceipt(now_ns, acknowledged)
 
+    @_serialized
     def tick(self, now_ns: int) -> None:
         self._require_time(now_ns)
         if self._closed:
@@ -154,6 +209,7 @@ class GuardedActionController:
                 self.fail_closed()
                 raise ControlSafetyError("controller heartbeat expired; input released")
 
+    @_serialized
     def pause(self) -> None:
         try:
             self._release()
@@ -168,6 +224,7 @@ class GuardedActionController:
             self._running_at_ns = None
             self._heartbeat_ns = None
 
+    @_serialized
     def disarm(self) -> None:
         try:
             self.pause()
@@ -176,6 +233,7 @@ class GuardedActionController:
             self._session_started_ns = None
             self._has_started = False
 
+    @_serialized
     def fail_closed(self) -> None:
         try:
             self.disarm()
@@ -191,6 +249,11 @@ class GuardedActionController:
             self._closed = True
 
     def close(self) -> None:
+        self._closing.set()
+        self._close_locked()
+
+    @_serialized
+    def _close_locked(self) -> None:
         if self._closed:
             return
         self.fail_closed()
@@ -201,15 +264,33 @@ class GuardedActionController:
         finally:
             self._closed = True
 
-    def _validate_dispatch(self, now_ns: int, deadline_ns: int) -> None:
+    def _validate_dispatch(
+        self, now_ns: int, deadline_ns: int, clock_ns: Callable[[], int] | None,
+    ) -> int:
         self._require_time(now_ns)
         self._require_time(deadline_ns)
         if not self.running:
             raise ControlSafetyError("live control is not running; no input was sent")
-        if now_ns > deadline_ns:
-            self.fail_closed()
+        try:
+            started = now_ns if clock_ns is None else clock_ns()
+            self._check_dispatch_time(started, now_ns, deadline_ns)
+            self.tick(started)
+            dispatch = started if clock_ns is None else clock_ns()
+            self._check_dispatch_time(dispatch, started, deadline_ns)
+        except Exception:
+            if self.armed or self.running:
+                self.fail_closed()
+            raise
+        return dispatch
+
+    def _check_dispatch_time(self, timestamp: int, previous: int, deadline_ns: int) -> None:
+        self._require_time(timestamp)
+        if self._closing.is_set():
+            raise ControlSafetyError("keyboard control is closing; input released")
+        if timestamp < previous:
+            raise ControlSafetyError("keyboard dispatch clock moved backwards; input released")
+        if timestamp > deadline_ns:
             raise ControlSafetyError("planner decision is stale; input released")
-        self.tick(now_ns)
 
     def _check_session_limit(self, now_ns: int) -> None:
         limit = self._seconds_ns(self._limits.maximum_session_seconds)

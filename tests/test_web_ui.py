@@ -5,9 +5,13 @@ import json
 import threading
 import unittest
 from dataclasses import replace
+from email.message import Message
+from http import HTTPStatus
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic_ns
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 
@@ -19,8 +23,11 @@ from geometry_dash_ai.app.state import AppState
 from geometry_dash_ai.app.ui import LOOPBACK_HOST, MAX_PREVIEW_BYTES, AlphaLocalWebApplication
 from geometry_dash_ai.capture import CaptureRegion, CaptureUnavailable
 from geometry_dash_ai.config.settings import AppConfig
-from geometry_dash_ai.control import MockActionBackend
-from geometry_dash_ai.vision.pipeline import PerceptionSnapshot
+from geometry_dash_ai.control import ControlUnavailable, MockActionBackend
+from geometry_dash_ai.learning import CalibrationStore, PhysicsCalibration
+from geometry_dash_ai.telemetry import RunHistoryStore, RunSummary
+from geometry_dash_ai.vision.pipeline import PerceptionSnapshot, build_pipeline
+from tests.visual_fixtures import frame, scene
 
 
 class LocalWebUiTests(unittest.TestCase):
@@ -150,10 +157,141 @@ class LocalWebUiTests(unittest.TestCase):
             self.assertEqual(application.status_payload()["status"], "READY")
             self.assertTrue(application.dispatch("reset", {})["ok"])
             self.assertFalse((root / "config" / "local.toml").exists())
+            self.assertEqual(application.status_payload()["status"], "SETUP_REQUIRED")
+            self.assertEqual(application._config, AppConfig())
             stopped = application.dispatch("emergency_stop", {})
             self.assertTrue(stopped["ok"])
             self.assertEqual(application.status_payload()["status"], "STOPPED")
             application.close()
+
+    def test_reset_restores_runtime_and_keeps_history_unless_selected(self) -> None:
+        for state in (AppState.READY, AppState.OBSERVING, AppState.SHADOW, AppState.ARMED):
+            with self.subTest(state=state), TemporaryDirectory() as directory:
+                root = Path(directory)
+                calibration = CalibrationStore(root)
+                fitted = PhysicsCalibration(sample_count=45, revision=3)
+                calibration.save(fitted, fitted)
+                history = RunHistoryStore(root)
+                saved_run = RunSummary(1, 0, 1, "dead", "cube", "spike", 0.8, 3)
+                history.append(saved_run)
+                application = self._application(root)
+                self.addCleanup(application.close)
+                self.assertTrue(application.dispatch("setup", self._setup_payload())["ok"])
+                supervisor = application._supervisor
+                backend = MockActionBackend()
+                if state is not AppState.READY:
+                    supervisor.begin_capture()
+                    supervisor.capture_ready()
+                if state in (AppState.SHADOW, AppState.ARMED):
+                    supervisor.enter_shadow()
+                if state is AppState.ARMED:
+                    supervisor.attach_control(backend)
+                    supervisor.arm(monotonic_ns(), Readiness(*([True] * 10)))
+                self.assertTrue(application._calibration.ready)
+                application._latest.append((
+                    cast(PerceptionSnapshot, None), np.zeros((2, 2, 3), dtype=np.uint8),
+                ))
+                result = application.dispatch("reset", {})
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["status"]["status"], "SETUP_REQUIRED")
+                self.assertEqual(result["status"]["setup"]["crop_width"], AppConfig().capture.width)
+                self.assertIs(supervisor.state.state, AppState.STOPPED)
+                if state is AppState.ARMED:
+                    self.assertTrue(backend.closed)
+                self.assertFalse(calibration.path.exists())
+                self.assertFalse(application._calibration.ready)
+                self.assertEqual(application._calibration.current, PhysicsCalibration())
+                self.assertIsNone(application._supervisor.controller)
+                self.assertIsNone(application.preview_bmp())
+                self.assertEqual(history.recent(), (saved_run,))
+                self.assertTrue(application.dispatch("reset", {"clear_history": True})["ok"])
+                self.assertEqual(history.recent(), ())
+                self.assertTrue(application.dispatch("reset", {})["ok"])
+                application.close()
+
+    def test_reset_after_permission_failure_returns_to_setup(self) -> None:
+        with TemporaryDirectory() as directory:
+            application = self._application(Path(directory))
+            self.addCleanup(application.close)
+            application.dispatch("setup", {**self._setup_payload(), "live_control": True})
+            application._supervisor.begin_capture()
+            application._supervisor.capture_ready()
+            application._supervisor.enter_shadow()
+            with patch(
+                "geometry_dash_ai.app.ui.KdeRemoteDesktopActionBackend",
+                side_effect=ControlUnavailable("permission denied"),
+            ):
+                result = application.dispatch("request_control", {"acknowledge_live_control": True})
+            self.assertFalse(result["ok"])
+            self.assertFalse(application._runtime_files.owns_control)
+            self.assertTrue(application.dispatch("reset", {})["ok"])
+            self.assertIsNone(application.status_payload()["last_ui_error"])
+            self.assertEqual(application.status_payload()["status"], "SETUP_REQUIRED")
+
+    def test_failed_reset_releases_held_input_before_disk_cleanup(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            application = self._application(root)
+            self.addCleanup(application.close)
+            application.dispatch("setup", {**self._setup_payload(), "live_control": True})
+            supervisor = application._supervisor
+            supervisor.begin_capture()
+            supervisor.capture_ready()
+            supervisor.enter_shadow()
+            backend = MockActionBackend()
+            supervisor.attach_control(backend)
+            now = monotonic_ns()
+            supervisor.arm(now, Readiness(*([True] * 10)))
+            supervisor.start(now)
+            controller = supervisor.controller
+            assert controller is not None
+            controller.set_held(True, now, now)
+
+            def fail_removal(*paths: Path) -> None:
+                self.assertFalse(backend.held)
+                self.assertTrue(backend.closed)
+                self.assertFalse(controller.armed)
+                raise OSError("cleanup failed")
+
+            with patch("geometry_dash_ai.app.ui.remove_local_files", side_effect=fail_removal):
+                result = application.dispatch("reset", {})
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["status"]["status"], "SETUP_REQUIRED")
+            self.assertIn("cleanup failed", result["error"])
+            self.assertFalse(application._config.control.enabled)
+            self.assertTrue((root / "config" / "local.toml").exists())
+            self.assertFalse(application.dispatch("start", {})["ok"])
+            self.assertTrue(application.dispatch("reset", {})["ok"])
+            self.assertFalse((root / "config" / "local.toml").exists())
+
+    def test_emergency_stop_preempts_a_reset_waiting_on_disk(self) -> None:
+        with TemporaryDirectory() as directory:
+            application = self._application(Path(directory))
+            self.addCleanup(application.close)
+            application._runtime_files.acquire_control()
+            started, finish = threading.Event(), threading.Event()
+
+            def wait_for_disk(*paths: Path) -> None:
+                started.set()
+                if not finish.wait(timeout=2):
+                    raise RuntimeError("test did not complete reset")
+
+            with patch("geometry_dash_ai.app.ui.remove_local_files", side_effect=wait_for_disk):
+                worker = threading.Thread(target=application.dispatch, args=("reset", {}))
+                worker.start()
+                try:
+                    self.assertTrue(started.wait(timeout=1))
+                    self.assertTrue(application.status_payload()["buttons"]["emergency_stop"])
+                    self.assertTrue(application._runtime_files.owns_control)
+                    application._runtime_files.request_stop()
+                    application._poll_control_safety()
+                    self.assertTrue(application.dispatch("emergency_stop", {})["ok"])
+                    self.assertEqual(application.status_payload()["status"], "STOPPED")
+                finally:
+                    finish.set()
+                    worker.join(timeout=2)
+            self.assertEqual(application.status_payload()["status"], "STOPPED")
+            self.assertFalse(application.dispatch("reset", {})["ok"])
 
     def test_invalid_setup_and_disallowed_actions_fail_without_side_effects(self) -> None:
         with TemporaryDirectory() as directory:
@@ -248,7 +386,7 @@ class LocalWebUiTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             application = self._application(Path(directory))
             source = BlockingSource()
-            application._make_source = lambda: source  # type: ignore[method-assign]
+            application._make_source = lambda config: source  # type: ignore[method-assign]
             application.dispatch("setup", self._setup_payload())
             application.dispatch("observe", {})
             self.assertTrue(source.started.wait(timeout=1.0))
@@ -260,11 +398,16 @@ class LocalWebUiTests(unittest.TestCase):
     def test_watchdog_releases_tap_and_routes_stop_to_control_owner_without_frames(self) -> None:
         class NotifyingBackend(MockActionBackend):
             tap_released = threading.Event()
+            session_closed = threading.Event()
 
             def release_action(self) -> None:
                 if self.held:
                     super().release_action()
                     self.tap_released.set()
+
+            def close(self) -> None:
+                super().close()
+                self.session_closed.set()
 
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -299,9 +442,12 @@ class LocalWebUiTests(unittest.TestCase):
                     controller.set_held(True, now, now)
                     observer._runtime_files.request_stop()
                     observer._poll_control_safety()
-                    self.assertTrue(observer._runtime_files.stop_path.exists())
-                    self.assertTrue(backend.held)
-                self.assertTrue(owner._stop.wait(timeout=1))
+                    self.assertFalse(observer._stop.is_set())
+                    # A stalled planner would be holding this same lock.
+                    self.assertTrue(backend.session_closed.wait(timeout=1))
+                    self.assertFalse(backend.held)
+                assert owner._control_watchdog is not None
+                owner._control_watchdog.join(timeout=1)
                 with owner._supervisor_lock:
                     self.assertIs(owner._supervisor.state.state, AppState.STOPPED)
                     self.assertFalse(backend.held)
@@ -311,7 +457,131 @@ class LocalWebUiTests(unittest.TestCase):
                 owner.close()
                 observer.close()
 
+    def test_live_actions_require_fresh_acknowledgement_and_focus_countdowns(self) -> None:
+        with TemporaryDirectory() as directory:
+            application = self._application(Path(directory))
+            backend = MockActionBackend()
+            clock = 1_000_000_000
+            payload = {"acknowledge_live_control": True}
+            try:
+                application.dispatch("setup", {**self._setup_payload(), "live_control": True})
+                supervisor = application._supervisor
+                supervisor.begin_capture()
+                supervisor.capture_ready()
+                supervisor.enter_shadow()
+                supervisor.attach_control(backend)
+                supervisor.set_physics_ready(True)
+                application._runtime_files.acquire_control()
+                pipeline = build_pipeline(AppConfig())
+                with patch("geometry_dash_ai.app.ui.monotonic_ns", side_effect=lambda: clock):
+                    self.assertFalse(application.dispatch("arm", {})["ok"])
+                    self.assertTrue(application.dispatch("arm", payload)["ok"])
+                    self.assertIn("ARMING IN 3", application.status_payload()["banner"])
+                    with application._supervisor_lock:
+                        clock += 1_000_000_000
+                        application._finish_live_countdown()
+                    self.assertIs(supervisor.state.state, AppState.SHADOW)
+                    clock += 2_000_000_000
+                    application._last_snapshot = pipeline.process(frame(scene(), 0, clock))
+                    with application._supervisor_lock:
+                        application._finish_live_countdown()
+                    self.assertIs(supervisor.state.state, AppState.ARMED)
+                    self.assertFalse(application.dispatch("start", {})["ok"])
+                    self.assertTrue(application.dispatch("start", payload)["ok"])
+                    self.assertIn("FOCUS GEOMETRY DASH", application.status_payload()["banner"])
+                    clock += 3_000_000_000
+                    application._last_snapshot = pipeline.process(frame(scene(), 1, clock))
+                    with application._supervisor_lock:
+                        application._finish_live_countdown()
+                    self.assertIs(supervisor.state.state, AppState.RUNNING)
+                    self.assertTrue(application.dispatch("pause", {})["ok"])
+                    self.assertFalse(application.dispatch("resume", {})["ok"])
+                    self.assertTrue(application.dispatch("resume", payload)["ok"])
+                    clock += 3_000_000_000
+                    application._last_snapshot = pipeline.process(frame(scene(), 2, clock))
+                    application._runtime_files.request_stop()
+                    with application._supervisor_lock:
+                        application._finish_live_countdown()
+                    self.assertIs(supervisor.state.state, AppState.STOPPED)
+                    self.assertEqual(backend.events, [])
+            finally:
+                application.close()
+
+    def test_http_handler_rejects_ambiguous_headers_and_deep_json_without_sockets(self) -> None:
+        with TemporaryDirectory() as directory:
+            application = self._application(Path(directory))
+            handler = object.__new__(application._handler_type())
+            handler.server = SimpleNamespace(server_port=49152)
+            handler.path = "/api/action"
+            token = application._token
+            for tokens, lengths, body, expected in (
+                (("\xff",), ("2",), b"{}", HTTPStatus.NOT_FOUND),
+                ((token, token), ("2",), b"{}", HTTPStatus.NOT_FOUND),
+                ((token,), ("2", "2"), b"{}", HTTPStatus.BAD_REQUEST),
+                ((token,), ("3",), b"{}", HTTPStatus.BAD_REQUEST),
+                ((token,), ("2200",), b"[" * 1100 + b"]" * 1100, HTTPStatus.BAD_REQUEST),
+            ):
+                with self.subTest(status=expected, contents=len(body)):
+                    handler.headers = Message()
+                    handler.headers.add_header("Host", f"{LOOPBACK_HOST}:49152")
+                    for value in tokens:
+                        handler.headers.add_header("X-GDAI-Token", value)
+                    for value in lengths:
+                        handler.headers.add_header("Content-Length", value)
+                    handler.rfile = BytesIO(body)
+                    with (
+                        patch.object(handler, "_send") as send,
+                        patch.object(application, "dispatch") as dispatch,
+                    ):
+                        handler.do_POST()
+                        self.assertEqual(send.call_args.args[0], expected)
+                        dispatch.assert_not_called()
+            body = b'{"action":"fixture"}'
+            handler.headers = Message()
+            handler.headers.add_header("Host", f"{LOOPBACK_HOST}:49152")
+            handler.headers.add_header("X-GDAI-Token", token)
+            handler.headers.add_header("Content-Length", str(len(body)))
+            handler.headers.add_header("Origin", "http://audit.invalid")
+            handler.rfile = BytesIO(body)
+            with (
+                patch.object(handler, "_send") as send,
+                patch.object(application, "dispatch", return_value={"ok": True}) as dispatch,
+            ):
+                handler.do_POST()
+                self.assertEqual(send.call_args.args[0], HTTPStatus.FORBIDDEN)
+                dispatch.assert_not_called()
+                handler.headers.replace_header("Origin", f"http://{LOOPBACK_HOST}:49152")
+                handler.do_POST()
+                self.assertEqual(send.call_args.args[0], HTTPStatus.OK)
+                dispatch.assert_called_once_with("fixture", {})
+            application.close()
+
     def test_permission_arriving_after_emergency_stop_is_closed(self) -> None:
+        self._assert_late_permission_closed("emergency_stop", "STOPPED")
+
+    def test_configured_mock_input_never_opens_a_keyboard_portal(self) -> None:
+        with TemporaryDirectory() as directory:
+            config = AppConfig()
+            config = replace(config, control=replace(config.control, backend="mock"))
+            application = self._application(Path(directory), config)
+            try:
+                application.dispatch("setup", {**self._setup_payload(), "live_control": True})
+                application._supervisor.begin_capture()
+                application._supervisor.capture_ready()
+                application._supervisor.enter_shadow()
+                with patch("geometry_dash_ai.app.ui.KdeRemoteDesktopActionBackend") as portal:
+                    reply = application.dispatch(
+                        "request_control", {"acknowledge_live_control": True},
+                    )
+                self.assertTrue(reply["ok"])
+                portal.assert_not_called()
+            finally:
+                application.close()
+
+    def test_permission_arriving_after_reset_is_closed(self) -> None:
+        self._assert_late_permission_closed("reset", "SETUP_REQUIRED")
+
+    def _assert_late_permission_closed(self, action: str, status: str) -> None:
         with TemporaryDirectory() as directory:
             application = self._application(Path(directory))
             backend = MockActionBackend()
@@ -346,15 +616,18 @@ class LocalWebUiTests(unittest.TestCase):
                     )
                     self.assertFalse(duplicate["ok"])
                     create_backend.assert_called_once()
-                    self.assertTrue(application.dispatch("emergency_stop", {})["ok"])
+                    self.assertTrue(application.dispatch(action, {})["ok"])
+                    self.assertEqual(application.status_payload()["status"], status)
                 finally:
                     finish.set()
                     worker.join(timeout=2)
-                    application.close()
             self.assertEqual(len(replies), 1)
             self.assertFalse(replies[0]["ok"])
             self.assertTrue(backend.closed)
             self.assertFalse(application._runtime_files.owns_control)
+            self.assertIsNone(application._supervisor.controller)
+            self.assertEqual(application.status_payload()["status"], status)
+            application.close()
 
     def test_shutdown_releases_input_before_waiting_for_http_workers(self) -> None:
         with TemporaryDirectory() as directory:

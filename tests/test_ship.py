@@ -174,6 +174,22 @@ class ShipTests(unittest.TestCase):
             self.assertAlmostEqual(baseline.y, recovered.y, places=8)
             self.assertAlmostEqual(baseline.vy, recovered.vy, places=8)
 
+    def test_capture_age_shifts_only_future_commands(self) -> None:
+        parameters = replace(self.physics, response_latency_seconds=0.05, time_step=0.01)
+        controls = ShipInputState(False, True, (ShipInputEdge(0.02, True),))
+        decision = plan_ship_action(
+            self.ship, self.corridor, parameters,
+            ShipPlannerConfig(segments=1, segment_steps=2),
+            input_state=controls, command_start_seconds=0.03,
+        )
+        release = next(candidate for candidate in decision.candidates if not candidate.actions[0])
+        self.assertEqual(decision.horizon_steps, 10)
+        self.assertEqual(
+            [sample.held for sample in release.trajectory.samples],
+            [False] * 2 + [True] * 6 + [False] * 3,
+        )
+        self.assertAlmostEqual(release.trajectory.samples[-1].vy, 20.8, places=8)
+
     def test_delayed_planner_adds_bounded_tail_and_reports_exact_choice(self) -> None:
         parameters = replace(self.physics, response_latency_seconds=0.2)
         decision = plan_ship_action(self.ship, self.corridor, parameters)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import numpy as np
 
@@ -99,6 +100,23 @@ class ObserveOnlyTests(unittest.TestCase):
             ValueError, "active project root"
         ):
             buffer.write_event("death", Path(directory))
+
+    def test_diagnostic_frame_write_is_atomic_and_rejects_symlink(self) -> None:
+        image = np.zeros((4, 4, 3), dtype=np.uint8)
+        region = CaptureRegion(0, 0, 4, 4)
+        buffer = DiagnosticFrameBuffer(1)
+        buffer.append(CapturedFrame(image, 1, 0, region))
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch("geometry_dash_ai.telemetry.frames.Path.cwd", return_value=root):
+                original = buffer.write_event("death", root)
+                with np.load(original, allow_pickle=False) as stored:
+                    np.testing.assert_array_equal(stored["frames"], image[None, ...])
+                alias = original.with_name("alias.npz")
+                alias.symlink_to(original)
+                with self.assertRaisesRegex(OSError, "symlink"):
+                    buffer.write_event("alias", root)
+                self.assertTrue(alias.is_symlink())
 
     def test_runtime_source_does_not_import_control_package(self) -> None:
         from geometry_dash_ai.vision import runtime

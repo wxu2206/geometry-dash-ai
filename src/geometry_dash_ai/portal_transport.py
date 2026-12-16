@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections import deque
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
@@ -18,6 +19,8 @@ from typing import Any, Protocol, cast
 PORTAL_BUS = "org.freedesktop.portal.Desktop"
 PORTAL_PATH = "/org/freedesktop/portal/desktop"
 REQUEST_INTERFACE = "org.freedesktop.portal.Request"
+_REQUEST_ROOT = PORTAL_PATH + "/request"
+_MAX_EARLY_RESPONSES = 8
 SESSION_INTERFACE = "org.freedesktop.portal.Session"
 SCREENCAST_INTERFACE = "org.freedesktop.portal.ScreenCast"
 REMOTE_DESKTOP_INTERFACE = "org.freedesktop.portal.RemoteDesktop"
@@ -126,23 +129,25 @@ class PortalTransport:
             "oa{sv}",
             [validate_object_path(session_path, description="ScreenCast session"), {}],
         )
-        body = _body(reply)
-        if len(body) != 1 or isinstance(body[0], bool) or not isinstance(body[0], int):
-            raise PortalTransportError("PipeWire remote FD handle was missing")
-        index = body[0]
         unix_fds = getattr(reply, "unix_fds", None)
-        if not isinstance(unix_fds, list) or not 0 <= index < len(unix_fds):
-            raise PortalTransportError("PipeWire remote FD was missing")
-        received = unix_fds[index]
-        if isinstance(received, bool) or not isinstance(received, int) or received < 0:
-            raise PortalTransportError("PipeWire remote FD was invalid")
+        descriptors = unix_fds if isinstance(unix_fds, list) else []
         try:
-            owned = os.dup(received)
+            body = _body(reply)
+            if len(body) != 1 or type(body[0]) is not int:
+                raise PortalTransportError("PipeWire remote FD handle was missing")
+            index = body[0]
+            if not 0 <= index < len(descriptors):
+                raise PortalTransportError("PipeWire remote FD was missing")
+            received = descriptors[index]
+            if type(received) is not int or received < 0:
+                raise PortalTransportError("PipeWire remote FD was invalid")
+            return os.dup(received)
         except OSError as exc:
             raise PortalTransportError("PipeWire remote FD could not be retained") from exc
-        with suppress(OSError):
-            os.close(received)
-        return owned
+        finally:
+            for descriptor in {fd for fd in descriptors if type(fd) is int and fd >= 0}:
+                with suppress(OSError):
+                    os.close(descriptor)
 
     async def remote_desktop_create_session(self, options: Mapping[str, object]) -> PortalResponse:
         return await self._request(
@@ -180,7 +185,7 @@ class PortalTransport:
         )
 
     async def notify_space_keysym(self, session_path: str, state: int) -> None:
-        if state not in {0, 1}:
+        if type(state) is not int or state not in {0, 1}:
             raise PortalTransportError("keyboard state is invalid")
         await self._method_return(
             PORTAL_BUS,
@@ -215,19 +220,51 @@ class PortalTransport:
         signature: str,
         body: list[object],
     ) -> PortalResponse:
-        reply = await self._method_return(
-            PORTAL_BUS,
-            PORTAL_PATH,
-            interface,
-            member,
-            signature,
-            body,
+        # The response can arrive before the method reply. Subscribe first and
+        # accept a response only for the returned path and returned unique sender.
+        early: deque[Any] = deque(maxlen=_MAX_EARLY_RESPONSES)
+        future: asyncio.Future[object] = self._loop.create_future()
+        request_path: str | None = None
+        sender: str | None = None
+        rule = (
+            f"type='signal',sender='{PORTAL_BUS}',interface='{REQUEST_INTERFACE}',"
+            f"member='Response',path_namespace='{_REQUEST_ROOT}'"
         )
-        reply_body = _body(reply)
-        if len(reply_body) != 1:
-            raise PortalTransportError("portal did not return a request handle")
-        request_path = validate_object_path(reply_body[0], description="portal request handle")
-        return await self._wait_response(request_path)
+
+        def handler(message: Any) -> bool:
+            if future.done() or not _is_response_signal(message):
+                return False
+            if request_path is None:
+                early.append(message)
+            elif message.path == request_path and message.sender == sender:
+                future.set_result(message)
+            return False
+
+        self._bus.add_message_handler(handler)
+        try:
+            await self._add_match(rule)
+            reply = await self._method_return(
+                PORTAL_BUS, PORTAL_PATH, interface, member, signature, body,
+            )
+            reply_body = _body(reply)
+            if len(reply_body) != 1:
+                raise PortalTransportError("portal did not return a request handle")
+            request_path = validate_object_path(reply_body[0], description="portal request handle")
+            sender = getattr(reply, "sender", None)
+            if not request_path.startswith(_REQUEST_ROOT + "/"):
+                raise PortalTransportError("portal request handle is outside the request namespace")
+            if not isinstance(sender, str) or not sender.startswith(":"):
+                raise PortalTransportError("portal reply lacked a unique sender")
+            for message in early:
+                handler(message)
+            try:
+                return _parse_response_signal(await asyncio.wait_for(future, self._timeout_seconds))
+            except TimeoutError as exc:
+                raise PortalTransportTimeout("portal request response timed out") from exc
+        finally:
+            self._bus.remove_message_handler(handler)
+            with suppress(PortalTransportError):
+                await self._remove_match(rule)
 
     async def _method_return(
         self,
@@ -253,34 +290,6 @@ class PortalTransport:
         if reply is None or not _is_method_return(reply):
             raise PortalTransportError(f"portal {member} returned an error")
         return reply
-
-    async def _wait_response(self, request_path: str) -> PortalResponse:
-        future: asyncio.Future[PortalResponse] = self._loop.create_future()
-        rule = (
-            "type='signal',sender='org.freedesktop.portal.Desktop',"
-            f"interface='{REQUEST_INTERFACE}',member='Response',path='{request_path}'"
-        )
-
-        def handler(message: Any) -> bool:
-            if future.done() or not _is_response_signal(message, request_path):
-                return False
-            try:
-                future.set_result(_parse_response_signal(message))
-            except PortalTransportError as exc:
-                future.set_exception(exc)
-            return False
-
-        self._bus.add_message_handler(handler)
-        try:
-            await self._add_match(rule)
-            try:
-                return await asyncio.wait_for(future, self._timeout_seconds)
-            except TimeoutError as exc:
-                raise PortalTransportTimeout("portal request response timed out") from exc
-        finally:
-            self._bus.remove_message_handler(handler)
-            with suppress(PortalTransportError):
-                await self._remove_match(rule)
 
     async def _add_match(self, rule: str) -> None:
         await self._method_return(DBUS_BUS, DBUS_PATH, DBUS_INTERFACE, "AddMatch", "s", [rule])
@@ -326,17 +335,15 @@ def _is_method_return(message: object) -> bool:
     return getattr(message, "message_type", None) is MessageType.METHOD_RETURN
 
 
-def _is_response_signal(message: object, request_path: str) -> bool:
+def _is_response_signal(message: object) -> bool:
     try:
         from dbus_next.constants import MessageType
     except ImportError:
         return False
-    # D-Bus delivers a service's unique sender name, not necessarily its
-    # well-known name. The installed AddMatch rule constrains sender to the
-    # fixed portal service; validate the remaining signal fields here.
+    path = getattr(message, "path", None)
     return (
         getattr(message, "message_type", None) is MessageType.SIGNAL
-        and getattr(message, "path", None) == request_path
+        and isinstance(path, str) and path.startswith(_REQUEST_ROOT + "/")
         and getattr(message, "interface", None) == REQUEST_INTERFACE
         and getattr(message, "member", None) == "Response"
     )

@@ -125,6 +125,16 @@ class ControlSafetyTests(unittest.TestCase):
                 self.assertEqual(backend.events, [])
                 self.assertFalse(controller.armed)
 
+    def test_dispatch_deadline_is_checked_with_the_clock_inside_the_guard(self) -> None:
+        now = 1_000_000_000
+        self.controller.arm(now)
+        self.controller.start(now)
+        reads = iter((now + 1, now + 3))
+        with self.assertRaisesRegex(ControlSafetyError, "stale"):
+            self.controller.set_held(True, now, now + 2, clock_ns=lambda: next(reads))
+        self.assertEqual(self.backend.events, [])
+        self.assertFalse(self.controller.armed)
+
     def test_release_transport_failure_closes_permission_session(self) -> None:
         class ReleaseFailureBackend(MockActionBackend):
             def release_action(self) -> None:

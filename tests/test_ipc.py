@@ -14,8 +14,12 @@ class LocalIpcTests(unittest.TestCase):
             runtime = LocalRuntimeFiles(Path(directory) / "runtime")
             runtime.request_stop()
             self.assertEqual(os.stat(runtime.stop_path).st_mode & 0o777, 0o600)
-            self.assertTrue(runtime.consume_stop())
             self.assertFalse(runtime.consume_stop())
+            with runtime:
+                runtime.acquire_control()
+                runtime.request_stop()
+                self.assertTrue(runtime.consume_stop())
+                self.assertFalse(runtime.consume_stop())
 
     def test_only_one_control_owner_is_allowed(self) -> None:
         with TemporaryDirectory() as directory:
@@ -38,6 +42,22 @@ class LocalIpcTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "symlink"):
                 runtime.request_stop()
             self.assertEqual(target.read_text(encoding="utf-8"), "safe")
+
+    def test_repeated_requests_do_not_overwrite_existing_inodes(self) -> None:
+        with TemporaryDirectory() as directory:
+            runtime = LocalRuntimeFiles(Path(directory) / "runtime")
+            runtime.request_stop()
+            inode = runtime.stop_path.stat().st_ino
+            runtime.request_stop()
+            self.assertEqual(runtime.stop_path.stat().st_ino, inode)
+
+    def test_control_lock_rejects_nonregular_files(self) -> None:
+        with TemporaryDirectory() as directory:
+            runtime = LocalRuntimeFiles(Path(directory) / "runtime")
+            os.mkfifo(runtime.lock_path, mode=0o600)
+            with self.assertRaisesRegex(RuntimeError, "regular file"):
+                runtime.acquire_control()
+            self.assertFalse(runtime.owns_control)
 
 
 if __name__ == "__main__":

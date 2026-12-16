@@ -18,6 +18,7 @@ from geometry_dash_ai.learning import (
     PhysicsCalibration,
     VisualCubeCalibrationCollector,
 )
+from geometry_dash_ai.learning.calibration import MAX_CALIBRATION_BYTES
 from geometry_dash_ai.tracking import ScrollEstimate, TrackedPlayer
 from geometry_dash_ai.vision import GeometryDetection, PlayerMode, ScreenBox
 from geometry_dash_ai.vision.pipeline import PerceptionMetrics, PerceptionSnapshot
@@ -87,11 +88,53 @@ class CalibrationTests(unittest.TestCase):
                 store.save(PhysicsCalibration(), PhysicsCalibration())
             self.assertEqual(target.read_text(encoding="utf-8"), "keep")
 
+    def test_load_rejects_a_file_that_grows_after_descriptor_validation(self) -> None:
+        with TemporaryDirectory() as directory:
+            store = CalibrationStore(Path(directory))
+            store.save(PhysicsCalibration(), PhysicsCalibration())
+            real_read = os.read
+            first_read = True
+
+            def grow_then_read(descriptor: int, size: int) -> bytes:
+                nonlocal first_read
+                if first_read:
+                    first_read = False
+                    with store.path.open("ab") as stream:
+                        stream.write(b" " * MAX_CALIBRATION_BYTES)
+                return real_read(descriptor, size)
+
+            with (
+                patch("geometry_dash_ai.safe_io.os.read", side_effect=grow_then_read),
+                self.assertRaisesRegex(CalibrationInvalid, "limit"),
+            ):
+                store.load()
+
+    def test_load_rejects_symlinked_calibration_files_or_parents(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = CalibrationStore(root)
+            store.save(PhysicsCalibration(), PhysicsCalibration())
+            original = root / "original"
+            store.path.rename(original)
+            store.path.symlink_to(original)
+            with self.assertRaises(CalibrationInvalid):
+                store.load()
+            store.path.unlink()
+            original.rename(store.path)
+            data = root / "data"
+            moved = root / "moved"
+            data.rename(moved)
+            data.symlink_to(moved, target_is_directory=True)
+            with self.assertRaises(CalibrationInvalid):
+                store.load()
+            with self.assertRaises(CalibrationInvalid):
+                store.save(PhysicsCalibration(), PhysicsCalibration())
+
     def test_visual_manual_jump_collection_saves_a_valid_model(self) -> None:
         with TemporaryDirectory() as directory:
             store = CalibrationStore(Path(directory))
             collector = VisualCubeCalibrationCollector(store, minimum_samples=20)
-            result = None
+            snapshots = []
             for index in range(31):
                 time = index * 0.0125
                 screen_y = 100.0 - 480.0 * time + 650.0 * time * time
@@ -114,7 +157,7 @@ class CalibrationTests(unittest.TestCase):
                     age_frames=index + 1,
                 )
                 geometry = GeometryDetection(confidence=0.8)
-                snapshot = PerceptionSnapshot(
+                snapshots.append(PerceptionSnapshot(
                     captured,
                     None,
                     tracked,
@@ -124,10 +167,23 @@ class CalibrationTests(unittest.TestCase):
                     ScrollEstimate(-3.0, -180.0, 0.8, timestamp),
                     False,
                     PerceptionMetrics(60.0, 1.0, 1.0, index + 1),
-                )
+                ))
+            with patch(
+                "geometry_dash_ai.safe_io.os.write", side_effect=OSError("injected"),
+            ) as write:
+                for snapshot in snapshots:
+                    self.assertIsNone(collector.update(snapshot))
+                write.assert_called_once()
+            self.assertFalse(collector.ready)
+            self.assertEqual(collector.current, PhysicsCalibration())
+            self.assertFalse(store.path.exists())
+
+            result = None
+            for snapshot in snapshots:
                 result = collector.update(snapshot) or result
             self.assertIsNotNone(result)
             self.assertTrue(collector.ready)
+            self.assertEqual(collector.current.revision, 1)
             self.assertTrue(store.path.exists())
 
     def test_symlink_calibration_directory_is_rejected(self) -> None:

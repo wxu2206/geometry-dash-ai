@@ -25,6 +25,7 @@ class VisualCubeCalibrationCollector:
         *,
         minimum_samples: int = 30,
         learning_rate: float = 0.05,
+        load_saved: bool = True,
     ) -> None:
         self._store = store
         self._calibrator = CubePhysicsCalibrator(minimum_samples, learning_rate)
@@ -32,7 +33,7 @@ class VisualCubeCalibrationCollector:
         self._scroll_speeds: deque[float] = deque(maxlen=240)
         self._started_ns: int | None = None
         self._ready = False
-        if store.path.exists():
+        if load_saved:
             try:
                 current, known_good = store.load()
                 self._calibrator.current = current
@@ -80,6 +81,8 @@ class VisualCubeCalibrationCollector:
         if not landed:
             return None
         samples = tuple(self._samples)
+        previous = self._calibrator.current
+        previous_known_good = self._calibrator.last_known_good
         try:
             fitted = self._calibrator.fit_airborne(samples)
             horizontal_speed = fitted.horizontal_speed
@@ -92,13 +95,14 @@ class VisualCubeCalibrationCollector:
                 collision_width=max(4.0, min(256.0, bounds.width)),
                 collision_height=max(4.0, min(256.0, bounds.height)),
             )
+            known_good = fitted if fitted.uncertainty <= 0.25 else previous_known_good
+            self._store.save(fitted, known_good)
             self._calibrator.current = fitted
-            if fitted.uncertainty <= 0.25:
-                self._calibrator.last_known_good = fitted
-            self._store.save(fitted, self._calibrator.last_known_good)
+            self._calibrator.last_known_good = known_good
             self._ready = True
             return fitted
         except CalibrationInvalid:
+            self._calibrator.current = previous
             return None
         finally:
             self._reset_arc()

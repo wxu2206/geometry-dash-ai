@@ -11,6 +11,9 @@ from geometry_dash_ai.app.state import AppState
 from geometry_dash_ai.app.supervisor import RuntimeSupervisor, SupervisorLimits
 from geometry_dash_ai.config.settings import AppConfig
 from geometry_dash_ai.control import MockActionBackend
+from geometry_dash_ai.evaluation.runner import EvaluationConfig, _Observation, _plan
+from geometry_dash_ai.physics.ship import ShipInputEdge, ShipInputState
+from geometry_dash_ai.simulation.models import GameMode
 from geometry_dash_ai.vision import PlayerMode
 from geometry_dash_ai.vision.__main__ import build_pipeline
 from tests.visual_fixtures import frame, scene
@@ -48,6 +51,16 @@ class SupervisorTests(unittest.TestCase):
         backend = MockActionBackend(granted=False)
         with self.assertRaisesRegex(RuntimeError, "not granted"):
             supervisor.attach_control(backend)
+        self.assertIs(supervisor.state.state, AppState.SHADOW)
+        self.assertEqual(backend.events, [])
+
+    def test_expired_arm_returns_to_shadow_without_dispatch(self) -> None:
+        supervisor = self._shadow()
+        backend = MockActionBackend()
+        supervisor.attach_control(backend)
+        supervisor.arm(1_000_000_000, _ready())
+        with self.assertRaisesRegex(RuntimeError, "arming expired"):
+            supervisor.start(32_000_000_000)
         self.assertIs(supervisor.state.state, AppState.SHADOW)
         self.assertEqual(backend.events, [])
 
@@ -212,7 +225,7 @@ class SupervisorTests(unittest.TestCase):
         supervisor.arm(clock[0], _ready())
         supervisor.start(clock[0])
 
-        def expired_plan(_snapshot: object) -> object:
+        def expired_plan(_snapshot: object, **_kwargs: object) -> object:
             clock[0] += 110_000_000
             return SimpleNamespace(hold=True, confidence=1.0, all_candidates_unsafe=False)
 
@@ -237,6 +250,171 @@ class SupervisorTests(unittest.TestCase):
         with patch("geometry_dash_ai.app.supervisor.plan_ship_action") as planner:
             supervisor._ship_decision(snapshot)
         self.assertEqual(planner.call_args.args[0].vx, 165.0)
+
+    def test_live_and_evaluation_ship_planners_agree_at_the_same_observation_boundary(self) -> None:
+        pipeline = build_pipeline(AppConfig())
+        snapshot = pipeline.process(frame(scene(mode=PlayerMode.SHIP)))
+        player = snapshot.tracked_player
+        assert player.bounds is not None and snapshot.local_geometry is not None
+        snapshot = replace(snapshot, scroll=replace(snapshot.scroll, speed_px_s=-180.0))
+        controls = ShipInputState(False, False, (
+            ShipInputEdge(0.017, True), ShipInputEdge(0.042, False),
+        ))
+        supervisor = RuntimeSupervisor(setup_complete=True, ship_response_latency_seconds=0.05)
+        live = supervisor._ship_decision(snapshot, input_state=controls)
+        offline = _plan(
+            _Observation(
+                GameMode.SHIP, snapshot.local_geometry, player.bounds.width, player.bounds.height,
+                player.vx + 180.0, -player.vy, False, player.confidence,
+            ),
+            False, 1.0 / 60.0, EvaluationConfig(ship_latency_ticks=3), controls,
+        )
+        self.assertEqual(live.horizon_steps, offline.horizon)
+        self.assertEqual(live.selected_candidate.actions, offline.chosen.ship_actions)
+        self.assertEqual(live.confidence, offline.confidence)
+
+    def test_ship_history_matches_dispatch_delay_with_reversals_and_frame_age(self) -> None:
+        pipeline = build_pipeline(AppConfig())
+        clock = [1_000_000_000]
+
+        class TimedBackend(MockActionBackend):
+            def press_action(self) -> None:
+                super().press_action()
+                clock[0] += 3_000_000
+
+            def release_action(self) -> None:
+                was_held = self.held
+                super().release_action()
+                if was_held:
+                    clock[0] += 4_000_000
+
+        supervisor = RuntimeSupervisor(
+            setup_complete=True, ship_response_latency_seconds=0.05,
+            planning_clock_ns=lambda: clock[0],
+        )
+        supervisor.begin_capture()
+        supervisor.capture_ready()
+        supervisor.enter_shadow()
+        backend = TimedBackend()
+        supervisor.attach_control(backend)
+        supervisor.arm(clock[0], _ready())
+        supervisor.start(clock[0])
+        holds = iter((True, False, False, False, False))
+
+        def plan(*_args: object, **_kwargs: object) -> object:
+            clock[0] += 7_000_000
+            return SimpleNamespace(hold=next(holds), confidence=1.0, all_candidates_unsafe=False)
+
+        start = 1_100_000_000
+        for sequence in range(6):
+            pipeline.process(frame(scene(mode=PlayerMode.SHIP), sequence,
+                                   start - (6 - sequence) * 16_000_000))
+        with patch("geometry_dash_ai.app.supervisor.plan_ship_action", side_effect=plan) as planner:
+            for sequence, elapsed_ms in enumerate((0, 25, 45, 78, 95), start=6):
+                capture_ns = start + elapsed_ms * 1_000_000
+                snapshot = pipeline.process(
+                    frame(scene(mode=PlayerMode.SHIP), sequence, capture_ns),
+                )
+                clock[0] = capture_ns + 5_000_000
+                supervisor.process(snapshot)
+        self.assertIs(supervisor.state.state, AppState.RUNNING)
+        self.assertEqual(backend.events, ["press", "release"])
+        history = [call.kwargs["input_state"] for call in planner.call_args_list]
+        self.assertEqual(history, [
+            ShipInputState(False, False),
+            ShipInputState(False, True, (ShipInputEdge(0.037, True),)),
+            ShipInputState(False, False, (ShipInputEdge(0.017, True), ShipInputEdge(0.042, False))),
+            ShipInputState(True, False, (ShipInputEdge(0.009, False),)),
+            ShipInputState(False, False),
+        ])
+        for call, controls in zip(planner.call_args_list, history, strict=True):
+            self.assertEqual(call.args[0].held, controls.effective_held)
+            self.assertEqual(call.args[2].response_latency_seconds, 0.05)
+            self.assertEqual(call.kwargs["command_start_seconds"], 0.005)
+
+    def test_ship_pause_releases_and_waits_for_pre_pause_commands_to_settle(self) -> None:
+        pipeline = build_pipeline(AppConfig())
+        clock = [1_000_000_000]
+        supervisor = RuntimeSupervisor(
+            setup_complete=True, ship_response_latency_seconds=0.05,
+            planning_clock_ns=lambda: clock[0],
+        )
+        supervisor.begin_capture()
+        supervisor.capture_ready()
+        supervisor.enter_shadow()
+        backend = MockActionBackend()
+        supervisor.attach_control(backend)
+        supervisor.arm(clock[0], _ready())
+        supervisor.start(clock[0])
+        decision = SimpleNamespace(hold=True, confidence=1.0, all_candidates_unsafe=False)
+        snapshots = [
+            pipeline.process(frame(scene(mode=PlayerMode.SHIP), sequence,
+                                   clock[0] + sequence * 16_000_000))
+            for sequence in range(12)
+        ]
+        with patch(
+            "geometry_dash_ai.app.supervisor.plan_ship_action", return_value=decision,
+        ) as plan:
+            clock[0] = snapshots[6].frame.timestamp_ns + 5_000_000
+            supervisor.process(snapshots[6])
+            self.assertTrue(backend.held)
+            clock[0] += 10_000_000
+            supervisor.pause()
+            self.assertFalse(backend.held)
+            supervisor.resume(clock[0])
+            clock[0] = snapshots[8].frame.timestamp_ns + 5_000_000
+            supervisor.process(snapshots[8])
+            self.assertEqual(plan.call_count, 1)
+            self.assertFalse(backend.held)
+            clock[0] = snapshots[11].frame.timestamp_ns + 5_000_000
+            supervisor.process(snapshots[11])
+            self.assertEqual(plan.call_count, 2)
+            self.assertEqual(plan.call_args.kwargs["input_state"], ShipInputState(False, False))
+            self.assertTrue(backend.held)
+        supervisor.emergency_stop()
+        self.assertFalse(backend.held)
+        self.assertTrue(backend.closed)
+        self.assertEqual(backend.events, ["press", "release", "press", "release"])
+
+    def test_ship_capture_before_notification_releases_without_planning(self) -> None:
+        pipeline = build_pipeline(AppConfig())
+        start = 1_000_000_000
+        clock = [start]
+
+        class TimedBackend(MockActionBackend):
+            def press_action(self) -> None:
+                super().press_action()
+                clock[0] += 20_000_000
+
+        supervisor = RuntimeSupervisor(
+            setup_complete=True, ship_response_latency_seconds=0.05,
+            planning_clock_ns=lambda: clock[0],
+        )
+        supervisor.begin_capture()
+        supervisor.capture_ready()
+        supervisor.enter_shadow()
+        backend = TimedBackend()
+        supervisor.attach_control(backend)
+        supervisor.arm(start, _ready())
+        supervisor.start(start)
+        snapshots = [
+            pipeline.process(frame(scene(mode=PlayerMode.SHIP), sequence,
+                                   start + sequence * 16_000_000))
+            for sequence in range(8)
+        ]
+        decision = SimpleNamespace(hold=True, confidence=1.0, all_candidates_unsafe=False)
+        with patch(
+            "geometry_dash_ai.app.supervisor.plan_ship_action", return_value=decision,
+        ) as plan:
+            clock[0] = snapshots[6].frame.timestamp_ns + 5_000_000
+            supervisor.process(snapshots[6])
+            self.assertTrue(backend.held)
+            self.assertLess(snapshots[7].frame.timestamp_ns, clock[0])
+            supervisor.process(snapshots[7])
+            self.assertEqual(plan.call_count, 1)
+        self.assertIs(supervisor.state.state, AppState.RUNNING)
+        self.assertFalse(backend.held)
+        self.assertEqual(backend.events, ["press", "release"])
 
     def test_live_dispatch_releases_while_raw_mode_and_track_disagree(self) -> None:
         snapshot = build_pipeline(AppConfig()).process(frame(scene()))
@@ -283,6 +461,25 @@ class SupervisorTests(unittest.TestCase):
         supervisor.process(second, 3_117_000_000)
         self.assertIs(supervisor.state.state, AppState.RUNNING)
         self.assertFalse(backend.held)
+
+    def test_retry_does_not_start_with_revoked_keyboard_permission(self) -> None:
+        supervisor = self._shadow()
+        backend = MockActionBackend()
+        supervisor.attach_control(backend)
+        supervisor.arm(1_000_000_000, _ready())
+        supervisor.start(1_000_000_001)
+        controller = supervisor.controller
+        assert controller is not None
+        controller.pause()
+        supervisor.state.transition(AppState.DEAD, "visual death test")
+        supervisor._last_death_ns = 1_000_000_000
+        backend.revoke_permission_only()
+
+        self.assertFalse(supervisor.maybe_retry(3_000_000_000))
+        with self.assertRaisesRegex(RuntimeError, "healthy keyboard permission"):
+            supervisor.retry(3_000_000_000)
+        self.assertIs(supervisor.state.state, AppState.DEAD)
+        self.assertEqual(backend.events, [])
 
 
 if __name__ == "__main__":
